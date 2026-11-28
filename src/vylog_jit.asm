@@ -1581,6 +1581,71 @@ v_jit_compile:
         cmp     rcx, 1
         je      .modi_one
         mov     [g_jit_sb], rcx
+        ; 2 的幂走位与：A mod 2^k 就是 A 的低 k 位，带符号修正即可。
+        ; 这比乘逆元还短（省掉一次 64 位 mul 和一次回乘），也是 d 的
+        ; 位型 xx..xx10..0 天然分辨得出来的一类。
+        ;   非负：A & (d-1)
+        ;   负  ：-((-A) & (d-1))   —— 与 idiv 的余数符号规则一致
+        ; 写成无分支：mask = A>>63（0 或 -1），abs = (A^mask)-mask，
+        ; 取位后 (r^mask)-mask 还原符号。INT64_MIN 也自洽。
+        mov     rax, rcx
+        dec     rax
+        test    rax, rcx
+        jnz     .modi_notpow
+        mov     [g_jit_kval+0], rax     ; d-1
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     r8d, 0x48               ; mov rdx, rax
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xC2
+        call    je_b
+        mov     r8d, 0x48               ; sar rdx, 63
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xFA
+        call    je_b
+        mov     r8d, 0x3F
+        call    je_b
+        mov     r8d, 0x48               ; xor rax, rdx
+        call    je_b
+        mov     r8d, 0x31
+        call    je_b
+        mov     r8d, 0xD0
+        call    je_b
+        mov     r8d, 0x48               ; sub rax, rdx
+        call    je_b
+        mov     r8d, 0x29
+        call    je_b
+        mov     r8d, 0xD0
+        call    je_b
+        mov     r8d, 0x48               ; and rax, imm32
+        call    je_b
+        mov     r8d, 0x25
+        call    je_b
+        mov     r8d, dword [g_jit_kval+0]
+        call    je_d
+        mov     r8d, 0x48               ; xor rax, rdx
+        call    je_b
+        mov     r8d, 0x31
+        call    je_b
+        mov     r8d, 0xD0
+        call    je_b
+        mov     r8d, 0x48               ; sub rax, rdx
+        call    je_b
+        mov     r8d, 0x29
+        call    je_b
+        mov     r8d, 0xD0
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+.modi_notpow:
+        mov     rcx, [r14+C_B]
         mov     rax, rcx
         shr     rax, 31
         jnz     .modi_idiv              ; d >= 2^31：保守
