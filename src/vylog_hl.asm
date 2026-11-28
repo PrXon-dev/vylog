@@ -1,0 +1,2684 @@
+
+;=====================================================================
+;  高层语法前端  (var / for / if / print / 数组下标)
+;
+;  原则：不建 AST，不做递归下降建树。
+;  源码从左到右扫一遍，看到什么就发什么格子，发完即弃。
+;  程序里不存在"变量名"——编译期就把名字换成内存地址常数，
+;  和标签换成格号是同一件事。运行期一次符号查找都不做。
+;
+;  变量住在每核私有的 scratch 内存里（SCRATCH_W 个字）。
+;  r0..r15 全部归程序；r10..r15 是代码生成的临时寄存器池。
+;
+;  四道编译期防线：
+;    1. 格号边界 + 已定义检查（所有跳转目标，线性扫描一遍）
+;    2. 标签强制化       （语法里根本没有写格号的地方）
+;    3. 槽类型标签       （标量 / 数组，用错立即报错）
+;    4. 地址越界检查     （变量必须落在 scratch 内）
+;
+;  每条检查都是 O(1)，因为结构是扁平的：没有作用域树、没有指针图。
+;=====================================================================
+
+HL_RECSZ    = 48
+HL_NAME     = 0
+HL_LEN      = 16
+HL_KIND     = 24
+HL_ADDR     = 32
+HL_SIZE     = 40
+
+KIND_SCALAR = 1
+KIND_ARRAY  = 2
+KIND_REG    = 3              ; 常驻寄存器：名字直接就是 r0..r9 之一
+
+NREG        = 10             ; 可分配给变量的寄存器数 r0..r9
+
+FX_SZ       = 24
+FX_CELL     = 0
+FX_FIELD    = 8
+FX_LABEL    = 16
+
+LS_SZ       = 40
+LS_TOP      = 0
+LS_BT       = 8
+LS_BF       = 16
+LS_OBT      = 24
+LS_OBF      = 32
+
+HL_MAXSYM   = 256
+HL_MAXFIX   = 2048
+HL_MAXLABEL = 1024
+HL_MAXDEPTH = 16
+HL_MAXTMP   = 6
+HL_MAXCELLREF = 256
+T_REG0      = 10            ; 临时寄存器池 = r10..r15
+
+E_NONE      = 0
+E_CELLS     = 1
+E_SYMS      = 2
+E_MEM       = 3
+E_EQ        = 4
+E_LBRACE    = 5
+E_RBRACE    = 6
+E_RBRACK    = 7
+E_EXPR      = 8
+E_COND      = 9
+E_UNDEF     = 10
+E_NOTARR    = 11
+E_NOTSCA    = 12
+E_JUMP      = 13
+E_OP        = 14
+E_DEPTH     = 15
+E_DUP       = 16
+E_LBLDUP    = 17
+E_LBLCOL    = 18
+E_MAX       = 19
+
+;---------------------------------------------------------------------
+;  词法
+;---------------------------------------------------------------------
+; rsi 前进，跳过空白/注释/换行（换行计数）
+hl_ws:
+.l:     movzx   eax, byte [rsi]
+        cmp     al, ' '
+        je      .sp
+        cmp     al, 9
+        je      .sp
+        cmp     al, 13
+        je      .sp
+        cmp     al, 10
+        je      .nl
+        cmp     al, ';'
+        je      .cm
+        ret
+.sp:    inc     rsi
+        jmp     .l
+.nl:    inc     qword [g_hl_line]
+        inc     rsi
+        jmp     .l
+.cm:    inc     rsi
+        movzx   eax, byte [rsi]
+        test    al, al
+        jz      .d
+        cmp     al, 10
+        jne     .cm
+        jmp     .nl
+.d:     ret
+
+; 只跳空格/Tab，不跨行。用于判断「表达式是否已到行尾」
+hl_sp:
+        movzx   eax, byte [rsi]
+        cmp     al, ' '
+        je      .s
+        cmp     al, 9
+        je      .s
+        ret
+.s:     inc     rsi
+        jmp     hl_sp
+
+; -> rax = 名字起点, rdx = 长度
+hl_ident:
+        mov     rax, rsi
+        xor     edx, edx
+.l:     movzx   ecx, byte [rsi]
+        cmp     cl, '_'
+        je      .t
+        cmp     cl, 'a'
+        jb      .u
+        cmp     cl, 'z'
+        jbe     .t
+        jmp     .d
+.u:     cmp     cl, 'A'
+        jb      .u2
+        cmp     cl, 'Z'
+        jbe     .t
+        jmp     .d
+.u2:    cmp     cl, '0'
+        jb      .d
+        cmp     cl, '9'
+        ja      .d
+.t:     inc     rsi
+        inc     rdx
+        jmp     .l
+.d:     ret
+
+; -> rax = 数值（十进制 / 0x 十六进制）
+hl_num:
+        xor     rax, rax
+        cmp     byte [rsi], '0'
+        jne     .dec
+        movzx   ecx, byte [rsi+1]
+        or      cl, 20h
+        cmp     cl, 'x'
+        jne     .dec
+        add     rsi, 2
+.hx:    movzx   ecx, byte [rsi]
+        cmp     cl, '0'
+        jb      .d
+        cmp     cl, '9'
+        jbe     .h1
+        or      cl, 20h
+        cmp     cl, 'a'
+        jb      .d
+        cmp     cl, 'f'
+        ja      .d
+        sub     cl, 'a'-10
+        jmp     .h2
+.h1:    sub     cl, '0'
+.h2:    movzx   ecx, cl
+        shl     rax, 4
+        add     rax, rcx
+        inc     rsi
+        jmp     .hx
+.dec:   movzx   ecx, byte [rsi]
+        cmp     cl, '0'
+        jb      .d
+        cmp     cl, '9'
+        ja      .d
+        movzx   ecx, cl
+        sub     ecx, '0'
+        imul    rax, rax, 10
+        add     rax, rcx
+        inc     rsi
+        jmp     .dec
+.d:     ret
+
+; rcx=ptr rdx=len r8=cstr -> rax=1/0     （clobber r9,r10,rax）
+hl_kw:
+        xor     r9, r9
+.c:     cmp     r9, rdx
+        jae     .e
+        movzx   eax, byte [r8+r9]
+        test    al, al
+        jz      .no
+        movzx   r10d, byte [rcx+r9]
+        cmp     r10d, eax
+        jne     .no
+        inc     r9
+        jmp     .c
+.e:     cmp     byte [r8+r9], 0
+        jne     .no
+        mov     eax, 1
+        ret
+.no:    xor     eax, eax
+        ret
+
+;---------------------------------------------------------------------
+;  错误记录（只记第一个）
+;---------------------------------------------------------------------
+; eax = 错误号（不破坏其它寄存器）
+hl_err:
+        cmp     qword [g_hl_err], 0
+        jne     .o
+        mov     [g_hl_err], rax
+        mov     rcx, [g_hl_line]
+        mov     [g_hl_errline], rcx
+        mov     [g_hl_errpos], rsi
+.o:     ret
+
+;---------------------------------------------------------------------
+;  符号表：名字在编译期就消失，只留地址常数
+;---------------------------------------------------------------------
+; rcx=名字 rdx=长度 -> rax=记录 或 0
+hl_symfind:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        mov     r12, rcx
+        mov     r13, rdx
+        xor     r14, r14
+        mov     rbp, [g_hl_nsyms]
+        lea     rbx, [g_hl_syms]
+.l:     cmp     r14, rbp
+        jae     .no
+        cmp     [rbx+HL_LEN], r13
+        jne     .n
+        xor     r8, r8
+.c:     cmp     r8, r13
+        jae     .hit
+        movzx   eax, byte [r12+r8]
+        movzx   edx, byte [rbx+HL_NAME+r8]
+        cmp     eax, edx
+        jne     .n
+        inc     r8
+        jmp     .c
+.hit:   mov     rax, rbx
+        jmp     .o
+.n:     add     rbx, HL_RECSZ
+        inc     r14
+        jmp     .l
+.no:    xor     eax, eax
+.o:     pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        ret
+
+; rcx=名字 rdx=长度 r8=kind r9=addr r10=size -> rax=记录 或 0
+hl_symdef:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        mov     r12, rcx
+        mov     r13, rdx
+        mov     r14, [g_hl_nsyms]
+        cmp     r14, HL_MAXSYM
+        jae     .no
+        mov     rax, r14
+        imul    rax, HL_RECSZ
+        lea     rbx, [g_hl_syms]
+        add     rbx, rax
+        mov     qword [rbx+HL_NAME], 0
+        mov     qword [rbx+HL_NAME+8], 0
+        xor     eax, eax
+.cp:    cmp     rax, 15
+        jae     .cpd
+        cmp     rax, r13
+        jae     .cpd
+        movzx   edx, byte [r12+rax]
+        mov     [rbx+HL_NAME+rax], dl
+        inc     rax
+        jmp     .cp
+.cpd:   mov     [rbx+HL_LEN], r13
+        mov     [rbx+HL_KIND], r8
+        mov     [rbx+HL_ADDR], r9
+        mov     [rbx+HL_SIZE], r10
+        inc     qword [g_hl_nsyms]
+        mov     rax, rbx
+        jmp     .o
+.no:    xor     eax, eax
+.o:     pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  发格子 / 标签 / 回填
+;---------------------------------------------------------------------
+; rcx=op r8=A r9=B -> rax=格指针（0 = 溢出）
+hl_emit:
+        mov     rax, [g_hl_n]
+        cmp     rax, MAX_CELLS-1
+        jae     .full
+        mov     rdx, rax
+        shl     rdx, 6
+        add     rdx, [g_state+G_CELLS]
+        mov     [rdx+C_OP], rcx
+        mov     [rdx+C_A], r8
+        mov     [rdx+C_B], r9
+        mov     qword [rdx+C_VER], 0
+        mov     qword [rdx+C_TTRUE], 0
+        mov     qword [rdx+C_TFALSE], 0
+        mov     qword [rdx+C_AUX], 0
+        inc     qword [g_hl_n]
+        mov     rcx, [g_hl_n]
+        mov     [rdx+C_NEXT], rcx
+        mov     rax, rdx
+        ret
+.full:  mov     eax, E_CELLS
+        call    hl_err
+        xor     eax, eax
+        ret
+
+; rcx=格指针 rdx=字段偏移 r8=标签号
+hl_fixup:
+        mov     rax, [g_hl_nfix]
+        cmp     rax, HL_MAXFIX
+        jae     .skip
+        imul    rax, FX_SZ
+        lea     r9, [g_hl_fix]
+        add     r9, rax
+        mov     [r9+FX_CELL], rcx
+        mov     [r9+FX_FIELD], rdx
+        mov     [r9+FX_LABEL], r8
+        inc     qword [g_hl_nfix]
+.skip:  ret
+
+; -> rax = 新标签号（只碰 rax）
+hl_newlabel:
+        mov     rax, [g_hl_nlabel]
+        cmp     rax, HL_MAXLABEL
+        jae     .bad
+        inc     qword [g_hl_nlabel]
+        mov     qword [g_hl_ltgt+rax*8], -1
+        ret
+.bad:   mov     eax, E_CELLS
+        call    hl_err
+        xor     eax, eax
+        ret
+
+; rcx=标签号 rdx=格号
+hl_bind:
+        cmp     rcx, HL_MAXLABEL
+        jae     .o
+        mov     [g_hl_ltgt+rcx*8], rdx
+.o:     ret
+
+;---------------------------------------------------------------------
+;  临时寄存器池
+;---------------------------------------------------------------------
+hl_talloc:
+        mov     rax, [g_hl_tmp]
+        cmp     rax, HL_MAXTMP
+        jb      .ok
+        mov     eax, E_DEPTH
+        call    hl_err
+        mov     eax, T_REG0
+        ret
+.ok:    inc     qword [g_hl_tmp]
+        add     rax, T_REG0
+        ret
+
+hl_tfree:
+        cmp     qword [g_hl_tmp], 0
+        je      .o
+        dec     qword [g_hl_tmp]
+.o:     ret
+
+; 分配一个常驻寄存器给变量 -> rax = 寄存器号, 或 -1 表示已用完
+; rcx = 该变量的别名提示（用在报错里），不用
+hl_regalloc:
+        mov     rax, [g_hl_nreg]
+        cmp     rax, NREG
+        jae     .full
+        inc     qword [g_hl_nreg]
+        ret
+.full:  mov     rax, -1
+        ret
+
+;---------------------------------------------------------------------
+;  表达式    EXPR := TERM (('+'|'-') TERM)*
+;            TERM := ATOM ('*' ATOM)*
+;            ATOM := 数字 | 变量 | 变量[EXPR] | '(' EXPR ')'
+;
+;  值一律落在调用方指定的寄存器里，中间结果用临时池，不建树。
+;---------------------------------------------------------------------
+; 尝试把一个原子解析成「已在某寄存器里」的形式，不发格子。
+; 成功 -> rax = 寄存器号 (0..15)；失败 -> rax = -1（不消耗输入）
+; 只处理纯标识符；调用方负责回滚 rsi
+hl_atom_reg:
+        push    rbx
+        push    r12
+        mov     r12, rsi
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, 'a'
+        jb      .no
+        cmp     al, 'z'
+        ja      .no
+        call    hl_ident
+        test    rdx, rdx
+        jz      .no
+        mov     rcx, rax
+        call    hl_symfind
+        test    rax, rax
+        jz      .no
+        mov     rbx, rax
+        cmp     qword [rbx+HL_KIND], KIND_REG
+        jne     .no
+        call    hl_ws
+        cmp     byte [rsi], '['
+        je      .no                     ; 数组下标不是纯寄存器
+        mov     rax, [rbx+HL_ADDR]
+        jmp     .o
+.no:    mov     rsi, r12
+        mov     rax, -1
+.o:     pop     r12
+        pop     rbx
+        ret
+
+; rdi = 目标寄存器
+hl_expr:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        sub     rsp    , 0x20
+        mov     r12, rdi
+        call    hl_term
+        call    hl_ws
+.l:     cmp     qword [g_hl_err], 0
+        jne     .out
+        movzx   eax, byte [rsi]
+        cmp     al, '+'
+        je      .bin
+        cmp     al, '-'
+        je      .bin
+        jmp     .out
+.bin:   mov     r13d, eax
+        inc     rsi
+        call    hl_ws
+        ; 累积形状 x = x + v * k 直接折成一条 madd/maddi
+        cmp     r13b, '+'
+        jne     .nofold
+        mov     rdi, r12
+        call    hl_try_madd
+        cmp     rax, 1
+        je      .l
+.nofold:
+        ; 右操作数如果是常驻寄存器，直接用
+        mov     r14, rsi
+        call    hl_atom_reg
+        cmp     rax, -1
+        je      .gen
+        mov     [rsp+0x08], rax          ; 先存起来，hl_ws 会破坏 rax
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '*'
+        je      .regback
+        cmp     al, '/'
+        je      .regback
+        mov     rcx, OP_ADD
+        cmp     r13b, '-'
+        jne     .e1
+        mov     rcx, OP_SUB
+.e1:    mov     r8, r12
+        mov     r9, [rsp+0x08]
+        call    hl_emit
+        call    hl_ws
+        jmp     .l
+.regback: mov   rsi, r14
+.gen:   ; 右边是立即数？（只有 '+' 能走 ADDI）
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .gt
+        cmp     al, '9'
+        ja      .gt
+        mov     r14, rsi
+        call    hl_num
+        mov     rbx, rax                ; 立即数
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '*'
+        je      .rollback
+        cmp     al, '/'
+        je      .rollback
+        cmp     r13b, '-'
+        je      .subimm
+        mov     rcx, OP_ADDI
+        mov     r8, r12
+        mov     r9, rbx
+        call    hl_emit
+        jmp     .l
+.subimm: ; dst -= n  =>  ldi t,n ; sub dst,t
+        call    hl_talloc
+        mov     rcx, OP_LDI
+        mov     r8, rax
+        mov     r9, rbx
+        push    rax
+        call    hl_emit
+        pop     rax
+        mov     rcx, OP_SUB
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_tfree
+        jmp     .l
+.rollback:
+        mov     rsi, r14
+.gt:    call    hl_talloc
+        mov     rbx, rax
+        mov     rdi, rbx
+        call    hl_term
+        call    hl_ws
+        mov     rcx, OP_ADD
+        cmp     r13b, '-'
+        jne     .e2
+        mov     rcx, OP_SUB
+.e2:    mov     r8, r12
+        mov     r9, rbx
+        call    hl_emit
+        call    hl_tfree
+        jmp     .l
+.out:   add     rsp, 0x20
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  累加式折叠：dst = dst + X * K
+;    X 是寄存器变量，K 是常驻寄存器或立即数 -> 一条 madd/maddi 搞定
+;    in : rdi = 目标寄存器, rsi 指向 '+' 之后的第一个非空白字符
+;    out: rax = 1 表示已折叠（rsi 前进），0 表示不匹配（rsi 不动）
+;---------------------------------------------------------------------
+hl_try_madd:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x20
+        mov     r12, rdi                ; dst
+        mov     r13, rsi                ; 回滚点
+        call    hl_atom_reg
+        cmp     rax, 16
+        jae     .no
+        mov     r14, rax                ; 被乘数所在寄存器
+        mov     [rsp+0x08], rsi         ; hl_ws 会破坏 rax
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '*'
+        je      .mul
+        cmp     al, '/'
+        je      .no
+        jmp     .no
+.mul:   inc     rsi
+        call    hl_ws
+        mov     rbx, rsi
+        ; 右边是立即数？
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .regk
+        cmp     al, '9'
+        ja      .regk
+        call    hl_num
+        mov     r15, rsi                ; 立即数之后的位置
+        mov     [rsp+0x10], rax         ; 立即数
+        call    hl_sp                   ; 只跳空格，跨行表示表达式结束
+        movzx   eax, byte [rsi]
+        cmp     al, '+'
+        je      .back
+        cmp     al, '-'
+        je      .back
+        cmp     al, ')'
+        je      .okimm
+        cmp     al, 13
+        je      .okimm
+        cmp     al, 10
+        je      .okimm
+        cmp     al, '}'
+        je      .okimm
+        cmp     al, 0
+        je      .okimm
+        jmp     .no
+.regk:  ; 手动解析标识符：hl_atom_reg 内部会跳换行，这里不能跨行
+        mov     rsi, rbx
+        call    hl_ident
+        test    rdx, rdx
+        jz      .no
+        mov     rcx, rax
+        call    hl_symfind
+        test    rax, rax
+        jz      .no
+        cmp     qword [rax+HL_KIND], KIND_REG
+        jne     .no
+        mov     r15, rsi
+        mov     r10, [rax+HL_ADDR]
+        mov     [rsp+0x10], r10
+        call    hl_sp
+        movzx   eax, byte [rsi]
+        cmp     al, '+'
+        je      .back
+        cmp     al, '-'
+        je      .back
+        cmp     al, ')'
+        je      .okreg
+        cmp     al, 13
+        je      .okreg
+        cmp     al, 10
+        je      .okreg
+        cmp     al, '}'
+        je      .okreg
+        cmp     al, 0
+        je      .okreg
+        jmp     .no
+.back:  ; 后面还有 +/-
+        mov     rsi, r13
+        jmp     .no
+.okimm: mov     rcx, OP_MADDI
+        jmp     .emit
+.okreg: mov     rcx, OP_MADD
+.emit:  mov     r8, r12
+        mov     r9, r14
+        call    hl_emit
+        test    rax, rax
+        jz      .no
+        mov     r10, [rsp+0x10]
+        mov     [rax+C_TTRUE], r10      ; 第三个操作数借 TTRUE
+        mov     rsi, r15
+        call    hl_ws
+        mov     rax, 1
+        jmp     .out
+.no:    mov     rsi, r13
+        xor     eax, eax
+.out:   add     rsp, 0x20
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+; rdi = 目标寄存器
+hl_term:
+        push    rbx
+        push    r12
+        push    r13
+        sub     rsp, 0x20
+        mov     r12, rdi
+        call    hl_atom
+        call    hl_ws
+.l:     cmp     qword [g_hl_err], 0
+        jne     .out
+        movzx   eax, byte [rsi]
+        mov     r13, OP_MUL
+        cmp     al, '*'
+        je      .gotop
+        mov     r13, OP_DIV
+        cmp     al, '/'
+        jne     .out
+.gotop: inc     rsi
+        call    hl_ws
+        call    hl_atom_reg
+        cmp     rax, -1
+        je      .gen
+        mov     rcx, r13
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_ws
+        jmp     .l
+.gen:   ; 右边是立即数且运算符是 '*'？ 直接 muli，省掉 ldi + mul 两格
+        cmp     r13, OP_MUL
+        jne     .genfull
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .genfull
+        cmp     al, '9'
+        ja      .genfull
+        mov     rbx, rsi
+        call    hl_num
+        push    rax
+        mov     r10, rsi
+        call    hl_sp
+        movzx   eax, byte [rsi]
+        cmp     al, 13
+        je      .okmi
+        cmp     al, 10
+        je      .okmi
+        cmp     al, ')'
+        je      .okmi
+        cmp     al, '}'
+        je      .okmi
+        cmp     al, 0
+        je      .okmi
+        ; 后面接 + / - 也说明乘法在这里收尾，可以安全用 muli。
+        ; 少了这两条，`a * k + c` 会退回 ldi + mul 两格。
+        cmp     al, '+'
+        je      .okmi
+        cmp     al, '-'
+        je      .okmi
+        cmp     al, '*'
+        je      .nomimul
+        cmp     al, '/'
+        je      .nomimul
+        pop     rax
+        mov     rsi, rbx
+        jmp     .genfull
+.nomimul:
+        pop     rax
+        mov     rsi, rbx
+        jmp     .genfull
+.okmi:  pop     rax
+        mov     rcx, OP_MULI
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_ws
+        jmp     .l
+.genfull:
+        call    hl_talloc
+        mov     rbx, rax
+        mov     rdi, rbx
+        call    hl_atom
+        call    hl_ws
+        mov     rcx, r13
+        mov     r8, r12
+        mov     r9, rbx
+        call    hl_emit
+        call    hl_tfree
+        jmp     .l
+.out:   add     rsp, 0x20
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+; rdi = 目标寄存器
+hl_atom:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        sub     rsp, 0x28
+        mov     r12, rdi
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '('
+        je      .paren
+        cmp     al, '0'
+        jb      .ident
+        cmp     al, '9'
+        ja      .ident
+        ; ---- 数字 ----
+        call    hl_num
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        jmp     .out
+.paren: inc     rsi
+        call    hl_ws
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], ')'
+        jne     .badbrack
+        inc     rsi
+        jmp     .out
+.ident:
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     [g_hl_tname], rax
+        mov     [g_hl_tlen], rdx
+        ; cell() -> 当前发射点的格号。程序可以在编译期「点名」自己的格子。
+        mov     rcx, rax
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_cellw]
+        call    hl_kw
+        test    rax, rax
+        jz      .notcell
+        call    hl_ws
+        cmp     byte [rsi], '('
+        jne     .notcell
+        inc     rsi
+        call    hl_ws
+        ; cell()        -> 本语句结束之后的那一格
+        ; cell(@name)   -> 名为 @name 的标签绑定的格（可前向引用）
+        cmp     byte [rsi], ')'
+        jne     .celllbl
+        inc     rsi
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     rdx, [g_hl_n]
+        dec     rdx
+        mov     [g_hl_pendcell], rdx
+        jmp     .out
+.celllbl:
+        cmp     byte [rsi], '@'
+        jne     .badexpr
+        inc     rsi
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     rcx, rax
+        mov     r13, rdx
+        call    hl_namelabel          ; -> rax = 该名字的标签号（没有就新开）
+        mov     r13, rax
+        call    hl_ws
+        cmp     byte [rsi], ')'
+        jne     .badexpr
+        inc     rsi
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        ; 直接登记成回填：标签在哪由 @name: 语句绑定
+        mov     rcx, rax
+        add     rcx, C_B
+        xor     edx, edx
+        mov     r8, r13
+        call    hl_fixup
+        ; 回填写进去的是「压实前」的格号，而 hl_opt 会重编号。
+        ; 所以这一格必须和 cell() 一样登记进 cellref，让 fixcellrefs 重映射。
+        mov     rdx, [g_hl_ncellref]
+        cmp     rdx, HL_MAXCELLREF
+        jae     .out
+        mov     rcx, [g_hl_n]
+        dec     rcx
+        mov     [g_hl_cellref+rdx*8], rcx
+        inc     qword [g_hl_ncellref]
+        jmp     .out
+.notcell:
+        ; `emit(op, a, b)` 是运行期造格子的原子，不是变量名
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_emit]
+        call    hl_kw
+        test    rax, rax
+        jz      .nogen
+        call    hl_ws
+        cmp     byte [rsi], '('
+        jne     .nogen
+        mov     rdi, r12
+        call    hl_genatom
+        jmp     .out
+.nogen:
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        call    hl_symfind
+        test    rax, rax
+        jz      .undef
+        mov     rbx, rax
+        call    hl_ws
+        cmp     qword [rbx+HL_KIND], KIND_REG
+        je      .regv
+        cmp     byte [rsi], '['
+        je      .idx
+        cmp     qword [rbx+HL_KIND], KIND_SCALAR
+        jne     .notsca
+        ; 标量读：变量名就是地址常数，一格 lda 直接读
+        mov     rcx, OP_LDA
+        mov     r8, r12
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        jmp     .out
+.regv:  ; 常驻寄存器：直接 mov（除非已经在目标里）
+        cmp     byte [rsi], '['
+        je      .notsca
+        mov     rax, [rbx+HL_ADDR]
+        cmp     rax, r12
+        je      .out                    ; 已在目标寄存器，无需动作
+        mov     rcx, OP_MOV
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        jmp     .out
+.idx:   cmp     qword [rbx+HL_KIND], KIND_ARRAY
+        jne     .notarr
+        inc     rsi
+        call    hl_ws
+        mov     r14, rsi
+        ; 下标是立即数？ 一格 lda 直接算绝对地址
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .idxgen
+        cmp     al, '9'
+        ja      .idxgen
+        call    hl_num
+        mov     r13, rax
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .idxback
+        inc     rsi
+        mov     rax, [rbx+HL_ADDR]
+        add     rax, r13
+        mov     rcx, OP_LDA
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        jmp     .out
+.idxback: mov    rsi, r14
+.idxgen:
+        ; 下标是常驻寄存器？ 一格 ldax 完成
+        mov     r14, rsi
+        call    hl_atom_reg
+        cmp     rax, 16
+        jae     .idxfull
+        mov     r13, rax
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .idxfull2
+        inc     rsi
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r13
+        mov     rcx, OP_LDAX
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        jmp     .out
+.idxfull2: mov   rsi, r14
+.idxfull:
+        mov     rsi, r14
+        call    hl_talloc
+        mov     r13, rax
+        mov     rdi, r12           ; 下标算进 dst
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .badbrack
+        inc     rsi
+        mov     rcx, OP_LDI
+        mov     r8, r13
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        mov     rcx, OP_ADD
+        mov     r8, r12
+        mov     r9, r13
+        call    hl_emit
+        mov     rcx, OP_LDW
+        mov     r8, r12
+        mov     r9, r12
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.undef: mov     eax, E_UNDEF
+        jmp     .err
+.notarr: mov    eax, E_NOTARR
+        jmp     .err
+.notsca: mov    eax, E_NOTSCA
+        jmp     .err
+.badbrack: mov  eax, E_RBRACK
+        jmp     .err
+.badexpr: mov   eax, E_EXPR
+.err:   call    hl_err
+.out:   add     rsp, 0x28
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  emit(op, a, b) 原子：运行期往表尾追加一格
+;    in : rsi -> '('   rdi = 收「新格号」的目标槽
+;  生成三格 LDI 把 op/a/b 装进临时槽，再一格 OP_EMIT 交给运行时；
+;  运行时把新格号写回 rdi 指定的槽。这就是「程序在跑的时候长出新格子」。
+;---------------------------------------------------------------------
+hl_genatom:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x20
+        mov     r12, rdi                ; 目标槽
+        inc     rsi                     ; 跳过 '('
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .ganame
+        cmp     al, '9'
+        ja      .ganame
+        call    hl_num
+        mov     r13, rax
+        jmp     .gaop
+.ganame:
+        call    hl_ident
+        test    rdx, rdx
+        jz      .gbexpr
+        mov     rcx, rax
+        call    hl_opname
+        cmp     rax, -1
+        je      .gbopbad
+        mov     r13, rax
+.gaop:  call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .gbbrack
+        inc     rsi
+        call    hl_ws
+
+        call    hl_talloc
+        mov     rbx, rax                ; 槽：操作码
+        mov     rcx, OP_LDI
+        mov     r8, rbx
+        mov     r9, r13
+        call    hl_emit
+
+        call    hl_ws
+        call    hl_talloc
+        mov     r14, rax                ; 槽：A 操作数
+        mov     rdi, r14
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .gbout
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .gbbrack
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r15, rax                ; 槽：B 操作数
+        mov     rdi, r15
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .gbout
+        call    hl_ws
+        xor     r13d, r13d              ; 第 4 参数（新格的 next）还没有
+        cmp     byte [rsi], ','
+        jne     .gbclose
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r13, rax
+        mov     rdi, r13
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .gbout
+        inc     r13                     ; 槽号+1，0 表示「没给」
+        call    hl_ws
+.gbclose:
+        cmp     byte [rsi], ')'
+        jne     .gbbrack
+        inc     rsi
+
+        mov     rcx, OP_EMIT
+        mov     r8, rbx
+        mov     r9, r14
+        call    hl_emit
+        test    rax, rax
+        jz      .gbout
+        mov     [rax+C_TTRUE], r15
+        mov     [rax+C_TFALSE], r12
+        mov     [rax+C_VER], r13
+        call    hl_tfree
+        call    hl_tfree
+        call    hl_tfree
+        jmp     .gbout
+.gbopbad: mov   eax, E_OP
+        jmp     .gberr
+.gbbrack: mov  eax, E_RBRACK
+        jmp     .gberr
+.gbexpr: mov   eax, E_EXPR
+.gberr:   call    hl_err
+.gbout:   add     rsp, 0x20
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+; 操作码名字 -> 操作码编号（emit/patch 用）。找不到返回 -1
+; rcx=名字 rdx=长度 -> rax
+hl_opname:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        mov     r12, rcx
+        mov     r13, rdx
+        xor     r14, r14
+.l:     cmp     r14, OP_COUNT
+        jae     .no
+        lea     rbx, [op_names]
+        mov     rbx, [rbx+r14*8]
+        xor     r15, r15
+.c:     cmp     r15, r13
+        jae     .end
+        movzx   eax, byte [r12+r15]
+        movzx   ecx, byte [rbx+r15]
+        cmp     eax, ecx
+        jne     .nx
+        inc     r15
+        jmp     .c
+.end:   cmp     byte [rbx+r13], 0
+        jne     .nx
+        mov     rax, r14
+        jmp     .o
+.nx:    inc     r14
+        jmp     .l
+.no:    mov     rax, -1
+.o:     pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  条件： EXPR (<|>|==|!=) EXPR
+;  结果格写进 C_TTRUE/C_TFALSE，指向当前块的 g_hl_lbt / g_hl_lbf
+;---------------------------------------------------------------------
+hl_cond:
+        push    rbx
+        push    r12
+        push    r13
+        sub     rsp, 0x20
+        mov     r12, rsi
+        call    hl_atom_reg
+        cmp     rax, -1
+        je      .lhsgen
+        mov     [g_hl_cl], rax          ; 左边已经在寄存器里
+        mov     qword [g_hl_lreg], 1
+        jmp     .op
+.lhsgen:
+        mov     rsi, r12
+        mov     qword [g_hl_lreg], 0
+        call    hl_talloc
+        mov     r12, rax
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     [g_hl_cl], r12
+.op:    call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '<'
+        je      .lt
+        cmp     al, '>'
+        je      .gt
+        cmp     al, '='
+        je      .eq
+        cmp     al, '!'
+        je      .ne
+        mov     eax, E_COND
+        call    hl_err
+        jmp     .out
+.lt:    mov     r13d, 1
+        inc     rsi
+        jmp     .rhs
+.gt:    mov     r13d, 2
+        inc     rsi
+        jmp     .rhs
+.eq:    cmp     byte [rsi+1], '='
+        jne     .badc
+        mov     r13d, 3
+        add     rsi, 2
+        jmp     .rhs
+.ne:    cmp     byte [rsi+1], '='
+        jne     .badc
+        mov     r13d, 4
+        add     rsi, 2
+.rhs:   call    hl_ws
+        mov     rbx, rsi
+        mov     qword [g_hl_rreg], 0
+        call    hl_atom_reg
+        mov     [rsp+0x08], rax          ; r13 存着比较类型，不能借用
+        cmp     rax, -1
+        je      .rhsgen
+        cmp     rax, 16
+        jae     .rhsback                 ; 不是合法寄存器号
+        call    hl_ws
+        cmp     byte [rsi], '{'
+        jne     .rhsback
+        mov     rbx, [rsp+0x08]
+        mov     qword [g_hl_rreg], 1
+        jmp     .emit
+.rhsback: mov   rsi, rbx
+.rhsgen:
+        mov     rsi, rbx
+        call    hl_talloc
+        mov     rbx, rax
+        mov     rdi, rbx
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+.emit:  mov     r12, [g_hl_cl]
+        mov     rcx, OP_LT
+        mov     r8, r12
+        mov     r9, rbx
+        cmp     r13d, 3
+        jb      .pick
+        mov     rcx, OP_JZ
+        cmp     r13d, 4
+        jne     .pick
+        mov     rcx, OP_JNZ
+.pick:  cmp     r13d, 2
+        jne     .emit2
+        mov     r8, rbx                 ; '>' 交换两边
+        mov     r9, r12
+.emit2: call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     r12, rax
+        mov     rcx, r12
+        add     rcx, C_TTRUE
+        xor     edx, edx
+        mov     r8, [g_hl_lbt]
+        call    hl_fixup
+        mov     rcx, r12
+        add     rcx, C_TFALSE
+        xor     edx, edx
+        mov     r8, [g_hl_lbf]
+        call    hl_fixup
+        ; 释放本条件表达式借用的临时寄存器
+        cmp     qword [g_hl_lreg], 0
+        jne     .f1
+        call    hl_tfree
+.f1:    cmp     qword [g_hl_rreg], 0
+        jne     .out
+        call    hl_tfree
+        jmp     .out
+.badc:  mov     eax, E_COND
+        call    hl_err
+.out:   add     rsp, 0x20
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  块 / 语句
+;---------------------------------------------------------------------
+hl_block:
+        push    rbx
+        sub     rsp, 0x20
+.l:     call    hl_ws
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        movzx   eax, byte [rsi]
+        test    al, al
+        jz      .eof
+        cmp     al, '}'
+        je      .rb
+        call    hl_stmt
+        jmp     .l
+.rb:    inc     rsi
+        jmp     .out
+.eof:   mov     eax, E_RBRACE
+        call    hl_err
+.out:   add     rsp, 0x20
+        pop     rbx
+        ret
+
+; 顶层：读到文件尾为止
+hl_program:
+        push    rbx
+        sub     rsp, 0x20
+.l:     call    hl_ws
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        cmp     byte [rsi], 0
+        je      .out
+        cmp     byte [rsi], '}'
+        je      .stray
+        call    hl_stmt
+        jmp     .l
+.stray: mov     eax, E_RBRACE
+        call    hl_err
+.out:   add     rsp, 0x20
+        pop     rbx
+        ret
+
+hl_stmt:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x20
+        mov     rax, [g_hl_line]
+        mov     [g_hl_errline], rax
+
+        ; ---- @name: 具名标签，绑定到此刻的格号 ----
+        ; cell(@name) 编译期拿到的就是这个格号，可前向引用。
+        ; 有了它，「块头在哪」不用靠 cell() 猜（cell() 是语句结束之后那一格）。
+        cmp     byte [rsi], '@'
+        jne     .notlbl
+        inc     rsi
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     [g_hl_tname], rax
+        mov     [g_hl_tlen], rdx
+        mov     rcx, rax
+        call    hl_namelabel
+        mov     r14, rax
+        call    hl_ws
+        cmp     byte [rsi], ':'
+        jne     .badlblcol
+        inc     rsi
+        cmp     r14, [g_hl_nlabel]
+        jae     .badlblcol
+        cmp     qword [g_hl_ltgt+r14*8], -1
+        jne     .badlbldup
+        mov     rcx, r14
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        jmp     .out
+.notlbl:
+
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     r12, rax
+        mov     r13, rdx
+
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_var]
+        call    hl_kw
+        test    rax, rax
+        jnz     .var
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_for]
+        call    hl_kw
+        test    rax, rax
+        jnz     .for
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_if]
+        call    hl_kw
+        test    rax, rax
+        jnz     .if
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_print]
+        call    hl_kw
+        test    rax, rax
+        jnz     .print
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_patch]
+        call    hl_kw
+        test    rax, rax
+        jnz     .patch
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_jump]
+        call    hl_kw
+        test    rax, rax
+        jnz     .jump
+        jmp     .asg
+
+;--------------------------- var ---------------------------
+.var:   call    hl_ws
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     [g_hl_tname], rax
+        mov     [g_hl_tlen], rdx
+        mov     rcx, rax
+        call    hl_symfind
+        test    rax, rax
+        jnz     .dup
+        call    hl_ws
+        cmp     byte [rsi], '='
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        cmp     byte [rsi], '['
+        je      .varr
+
+        ; ---- 标量：优先领一个常驻寄存器 ----
+        call    hl_regalloc
+        cmp     rax, -1
+        je      .vsmem
+        mov     r14, rax                ; 寄存器号
+        mov     rdi, r14
+        call    hl_expr                 ; 初值直接算进这个寄存器
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        mov     r8d, KIND_REG
+        mov     r9, r14
+        mov     r10d, 1
+        call    hl_symdef
+        test    rax, rax
+        jz      .badsym
+        jmp     .out
+.vsmem: ; 寄存器用完，退回内存
+        call    hl_talloc
+        mov     rbx, rax                ; 值寄存器
+        mov     rdi, rbx
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rax, [g_hl_word]
+        cmp     rax, SCRATCH_W-1
+        jae     .badmem
+        inc     qword [g_hl_word]
+        mov     r14, rax                ; 地址
+        mov     rcx, OP_STA
+        mov     r8, rbx
+        mov     r9, r14
+        call    hl_emit
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        mov     r8d, KIND_SCALAR
+        mov     r9, r14
+        mov     r10d, 1
+        call    hl_symdef
+        test    rax, rax
+        jz      .badsym
+        call    hl_tfree
+        jmp     .out
+
+        ; ---- 数组字面量 [e, e, ...] ----
+.varr:  inc     rsi
+        call    hl_ws
+        mov     rax, [g_hl_word]
+        mov     [g_hl_base], rax
+        xor     ebx, ebx                ; 元素个数
+.v1:    call    hl_talloc
+        mov     r12, rax
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rax, [g_hl_base]
+        add     rax, rbx
+        cmp     rax, SCRATCH_W-1
+        jae     .badmem
+        mov     r14, rax
+        mov     rcx, OP_STA
+        mov     r8, r12
+        mov     r9, r14
+        call    hl_emit
+        call    hl_tfree
+        inc     rbx
+        cmp     rbx, SCRATCH_W
+        jae     .badmem
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .v2
+        inc     rsi
+        jmp     .v1
+.v2:    cmp     byte [rsi], ']'
+        jne     .badbrack
+        inc     rsi
+        mov     rax, [g_hl_base]
+        add     rax, rbx
+        mov     [g_hl_word], rax
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        mov     r8d, KIND_ARRAY
+        mov     r9, [g_hl_base]
+        mov     r10, rbx
+        call    hl_symdef
+        test    rax, rax
+        jz      .badsym
+        jmp     .out
+
+;--------------------------- print -------------------------
+.print: call    hl_ws
+        call    hl_talloc
+        mov     r12, rax
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, OP_OUT
+        mov     r8, r12
+        xor     r9d, r9d
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+
+;--------------------------- if ----------------------------
+.if:    call    hl_enter
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     r14, [g_hl_lsp]
+        call    hl_newlabel
+        mov     [r14+LS_BT], rax
+        mov     [g_hl_lbt], rax
+        call    hl_newlabel
+        mov     [r14+LS_BF], rax
+        mov     [g_hl_lbf], rax
+        call    hl_cond
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], '{'
+        jne     .badbrace
+        inc     rsi
+        mov     rcx, [r14+LS_BT]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        call    hl_block
+        mov     r14, [g_hl_lsp]
+        mov     rcx, [r14+LS_BF]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        call    hl_leave
+        jmp     .out
+
+;--------------------------- for ---------------------------
+.for:   call    hl_enter
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     r14, [g_hl_lsp]
+        call    hl_newlabel
+        mov     [r14+LS_TOP], rax
+        mov     rcx, rax
+        mov     rdx, [g_hl_n]
+        call    hl_bind              ; 循环顶 = 条件求值的第一格
+        call    hl_newlabel
+        mov     [r14+LS_BT], rax
+        mov     [g_hl_lbt], rax
+        call    hl_newlabel
+        mov     [r14+LS_BF], rax
+        mov     [g_hl_lbf], rax
+        call    hl_cond
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], '{'
+        jne     .badbrace
+        inc     rsi
+        mov     rcx, [r14+LS_BT]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        call    hl_block
+        mov     r14, [g_hl_lsp]
+        mov     rcx, OP_JMP
+        xor     r8d, r8d
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     rcx, rax
+        add     rcx, C_NEXT
+        xor     edx, edx
+        mov     r8, [r14+LS_TOP]
+        call    hl_fixup
+        mov     rcx, [r14+LS_BF]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        call    hl_leave
+        jmp     .out
+
+;--------------------------- patch / jump ---------------------------
+; patch <格号表达式>, <字段>, <值表达式>
+; 字段号就是格内的 qword 下标：0=op 1=A 2=B 3=next 4=ver 5=true 6=false 7=aux
+.patch: call    hl_ws
+        call    hl_talloc
+        mov     rbx, rax                ; 槽：格号
+        mov     rdi, rbx
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r14, rax                ; 槽：字段号
+        mov     rdi, r14
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r15, rax                ; 槽：新值
+        mov     rdi, r15
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, OP_PATCH
+        mov     r8, rbx
+        mov     r9, r14
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     [rax+C_TTRUE], r15
+        call    hl_tfree
+        call    hl_tfree
+        call    hl_tfree
+        jmp     .out
+
+; jump <格号表达式>：跳到表上的位置，不是内存地址
+.jump:  call    hl_ws
+        call    hl_talloc
+        mov     rbx, rax
+        mov     rdi, rbx
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, OP_JMPI
+        mov     r8, rbx
+        xor     r9d, r9d
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+
+;--------------------------- 赋值 --------------------------
+.asg:   movzx   eax, byte [r12]
+        cmp     al, '0'
+        jb      .asg1
+        cmp     al, '9'
+        ja      .asg1
+        mov     eax, E_JUMP           ; 语句不能以数字开头
+        call    hl_err
+        jmp     .out
+.asg1:  mov     rcx, r12
+        mov     rdx, r13
+        call    hl_symfind
+        test    rax, rax
+        jz      .maybeemit
+        mov     rbx, rax
+        call    hl_ws
+        cmp     qword [rbx+HL_KIND], KIND_REG
+        je      .asgreg
+        cmp     byte [rsi], '['
+        je      .asgx
+        cmp     qword [rbx+HL_KIND], KIND_SCALAR
+        jne     .notsca
+        cmp     byte [rsi], '='
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r12, rax
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, OP_STA
+        mov     r8, r12
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.asgreg: ; 常驻寄存器：直接算进去，零格子（表达式本身就是最终值）
+        cmp     byte [rsi], '['
+        je      .notsca
+        cmp     byte [rsi], '='
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        mov     rdi, [rbx+HL_ADDR]
+        call    hl_expr
+        jmp     .out
+.asgx:  cmp     qword [rbx+HL_KIND], KIND_ARRAY
+        jne     .notarr
+        inc     rsi
+        call    hl_ws
+        ; 下标是常驻寄存器？ 用 stax 一格写回
+        mov     r14, rsi
+        call    hl_atom_reg
+        cmp     rax, 16
+        jae     .asgxs
+        mov     r15, rax
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .asgxr
+        inc     rsi
+        call    hl_ws
+        cmp     byte [rsi], '='
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r12, rax
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r15
+        mov     rcx, OP_STAX
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.asgxr: mov     rsi, r14
+.asgxs: mov     rsi, r14
+        call    hl_talloc
+        mov     r12, rax                 ; T1 = 地址
+        mov     rdi, r12
+        call    hl_expr                  ; 下标 -> T1
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .badbrack
+        inc     rsi
+        call    hl_talloc
+        mov     r13, rax
+        mov     rcx, OP_LDI
+        mov     r8, r13
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        mov     rcx, OP_ADD
+        mov     r8, r12
+        mov     r9, r13
+        call    hl_emit
+        call    hl_tfree
+        call    hl_ws
+        cmp     byte [rsi], '='
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r13, rax
+        mov     rdi, r13
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, OP_STW
+        mov     r8, r12
+        mov     r9, r13
+        call    hl_emit
+        call    hl_tfree
+        call    hl_tfree
+        jmp     .out
+
+.maybeemit:
+        ; 语句位置直接写 emit(...)：造一格，丢掉格号
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_emit]
+        call    hl_kw
+        test    rax, rax
+        jz      .undef
+        call    hl_ws
+        call    hl_talloc
+        mov     r12, rax
+        mov     rdi, rax
+        call    hl_genatom
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_tfree
+        jmp     .out
+
+.undef: mov     eax, E_UNDEF
+        jmp     .err
+.dup:   mov     eax, E_DUP
+        jmp     .err
+.badeq: mov     eax, E_EQ
+        jmp     .err
+.badmem: mov    eax, E_MEM
+        jmp     .err
+.badbrace: mov  eax, E_LBRACE
+        jmp     .err
+.badbrack: mov  eax, E_RBRACK
+        jmp     .err
+.badsym: mov    eax, E_SYMS
+        jmp     .err
+.notsca: mov    eax, E_NOTSCA
+        jmp     .err
+.notarr: mov    eax, E_NOTARR
+        jmp     .err
+.badexpr: mov   eax, E_EXPR
+        jmp     .err
+.badlbldup: mov eax, E_LBLDUP
+        jmp     .err
+.badlblcol: mov eax, E_LBLCOL
+        jmp     .err
+.err:   call    hl_err
+.out:
+        ; 语句结束：cell() 的占位格这时才知道自己是「下一格」
+        call    hl_resolve_cell
+        add     rsp, 0x20
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+; 语句收尾：cell() 的占位 LDI 现在才知道自己的值
+hl_resolve_cell:
+        push    rax
+        push    rcx
+        push    rdx
+        mov     rcx, [g_hl_pendcell]
+        cmp     rcx, -1
+        je      .rc_done
+        mov     qword [g_hl_pendcell], -1
+        mov     qword [g_hl_nnl], 0
+        mov     rax, rcx
+        shl     rax, 6
+        add     rax, [g_state+G_CELLS]
+        mov     rdx, [g_hl_n]
+        mov     [rax+C_B], rdx
+        mov     rdx, [g_hl_ncellref]
+        cmp     rdx, HL_MAXCELLREF
+        jae     .rc_done
+        mov     [g_hl_cellref+rdx*8], rcx
+        inc     qword [g_hl_ncellref]
+.rc_done:
+        pop     rdx
+        pop     rcx
+        pop     rax
+        ret
+
+;---------------------------------------------------------------------
+;  具名标签：@loop: 定义一个位置，cell(@loop) 取值就是它的格号
+;  名字表按「名字 + 长度」线性查，编译期用，运行时不留痕迹
+;---------------------------------------------------------------------
+; rcx=名字 rdx=长度 -> rax=标签号（没有就新开）
+hl_namelabel:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        mov     r12, rcx
+        mov     r13, rdx
+        xor     r14, r14
+        mov     r15, [g_hl_nnl]
+.nl:    cmp     r14, r15
+        jae     .mk
+        mov     rax, r14
+        imul    rax, 24
+        lea     rbx, [g_hl_nl]
+        add     rbx, rax
+        cmp     [rbx+8], r13
+        jne     .nx
+        xor     r8, r8
+.nc:    cmp     r8, r13
+        jae     .hit
+        movzx   eax, byte [r12+r8]
+        movzx   edx, byte [rbx+r8]
+        cmp     eax, edx
+        jne     .nx
+        inc     r8
+        jmp     .nc
+.hit:   mov     rax, [rbx+16]
+        jmp     .o
+.nx:    inc     r14
+        jmp     .nl
+.mk:    cmp     r15, 256
+        jae     .full
+        mov     rax, r15
+        imul    rax, 24
+        lea     rbx, [g_hl_nl]
+        add     rbx, rax
+        mov     qword [rbx], 0
+        mov     qword [rbx+8], 0
+        xor     eax, eax
+.cp:    cmp     rax, 15
+        jae     .cpd
+        cmp     rax, r13
+        jae     .cpd
+        movzx   edx, byte [r12+rax]
+        mov     [rbx+rax], dl
+        inc     rax
+        jmp     .cp
+.cpd:   mov     [rbx+8], r13
+        call    hl_newlabel
+        mov     [rbx+16], rax
+        inc     qword [g_hl_nnl]
+        jmp     .o
+.full:  mov     eax, E_SYMS
+        call    hl_err
+        xor     eax, eax
+.o:     pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;=====================================================================
+;  块栈：进入/离开一层，保存外层的 lbt/lbf
+;=======================================================================
+hl_enter:
+        mov     rax, [g_hl_depth]
+        cmp     rax, HL_MAXDEPTH
+        jb      .ok
+        mov     eax, E_DEPTH
+        call    hl_err
+        ret
+.ok:    imul    rax, LS_SZ
+        lea     rdx, [g_hl_ls]
+        add     rdx, rax
+        mov     [g_hl_lsp], rdx
+        mov     rcx, [g_hl_lbt]
+        mov     [rdx+LS_OBT], rcx
+        mov     rcx, [g_hl_lbf]
+        mov     [rdx+LS_OBF], rcx
+        inc     qword [g_hl_depth]
+        ret
+
+hl_leave:
+        cmp     qword [g_hl_depth], 0
+        je      .o
+        dec     qword [g_hl_depth]
+        mov     rax, [g_hl_depth]
+        test    rax, rax
+        jz      .top
+        dec     rax
+        imul    rax, LS_SZ
+        lea     rdx, [g_hl_ls]
+        add     rdx, rax
+        mov     [g_hl_lsp], rdx
+        mov     rcx, [rdx+LS_OBT]
+        mov     [g_hl_lbt], rcx
+        mov     rcx, [rdx+LS_OBF]
+        mov     [g_hl_lbf], rcx
+        ret
+.top:   mov     qword [g_hl_lsp], 0
+        mov     qword [g_hl_lbt], 0
+        mov     qword [g_hl_lbf], 0
+.o:     ret
+
+;=====================================================================
+;  入口： rcx=源码 rdx=长度
+;=====================================================================
+v_compile_hl:
+        push    rbx
+        push    rbp
+        push    rsi
+        push    rdi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x38
+        mov     [g_hl_src], rcx
+        mov     [g_state+G_SRC], rcx
+        mov     [g_state+G_INLEN], rdx
+        mov     qword [g_state+G_ERR], 0
+        mov     qword [g_hl_err], 0
+        mov     qword [g_hl_nsyms], 0
+        mov     qword [g_hl_nfix], 0
+        mov     qword [g_hl_nlabel], 0
+        mov     qword [g_hl_ncellref], 0
+        mov     qword [g_hl_word], 0
+        mov     qword [g_hl_tmp], 0
+        mov     qword [g_hl_nreg], 0
+        mov     qword [g_hl_depth], 0
+        mov     qword [g_hl_ok], 0
+        mov     qword [g_hl_line], 1
+        mov     qword [g_hl_errline], 1
+        mov     qword [g_hl_n], 0
+        mov     qword [g_hl_lbt], 0
+        mov     qword [g_hl_lbf], 0
+        mov     qword [g_state+G_LBLN], 0
+        mov     qword [g_state+G_NCELLS], 0
+        mov     qword [g_state+G_ENTRY], 0
+
+        ; 清格子表（64 字节对齐的一整块）
+        mov     rdi, [g_state+G_CELLS]
+        mov     rcx, MAX_CELLS*8
+        xor     eax, eax
+        rep stosq
+
+        mov     rsi, [g_hl_src]
+        call    hl_program
+        cmp     qword [g_hl_err], 0
+        jne     .fail
+
+        ; 收尾 halt
+        mov     rcx, OP_HALT
+        xor     r8d, r8d
+        xor     r9d, r9d
+        call    hl_emit
+        cmp     qword [g_hl_err], 0
+        jne     .fail
+
+        ; ---- 防线 1：所有跳转目标，一遍线性扫描 ----
+        xor     r12, r12
+.rs:    cmp     r12, [g_hl_nfix]
+        jae     .rsd
+        mov     rax, r12
+        imul    rax, FX_SZ
+        lea     rbx, [g_hl_fix]
+        add     rbx, rax
+        mov     rcx, [rbx+FX_LABEL]
+        cmp     rcx, [g_hl_nlabel]
+        jae     .rsbad
+        mov     rdx, [g_hl_ltgt+rcx*8]
+        cmp     rdx, -1
+        je      .rsundef
+        cmp     rdx, [g_hl_n]
+        jae     .rsoob
+        mov     rdi, [rbx+FX_CELL]
+        add     rdi, [rbx+FX_FIELD]
+        mov     [rdi], rdx
+        inc     r12
+        jmp     .rs
+.rsundef: mov    eax, E_JUMP
+        call    hl_err
+        jmp     .fail
+.rsoob: mov     eax, E_JUMP
+        call    hl_err
+        jmp     .fail
+.rsbad: mov     eax, E_JUMP
+        call    hl_err
+        jmp     .fail
+.rsd:
+        ; ---- 扁平优化遍：对成形后的格子表做窥孔收缩 + 压实 + 重编号 ----
+        call    hl_opt
+        ; cell() 在编译期抓到的是压实前的格号。压实会重编号，
+        ; 所以这里按映射表把它改回新格号——否则「编译期点名自己的格子」
+        ; 在优化之后就指错了。
+        call    hl_opt_fixcellrefs
+
+        ; ---- 语义验证遍：按操作码真实语义逐字段校验 ----
+        ; 这一步必须在 hl_opt 之后：重编号算错只有在这里才抓得到
+        call    hl_verify
+        test    rax, rax
+        jnz     .vf_ok
+        ; 诊断：直接打出格号与错误种类
+        lea     rcx, [s_vf_head]
+        call    v_puts
+        mov     rcx, [g_vf_badcell]
+        call    v_u64
+        lea     rcx, [s_vf_kind]
+        call    v_puts
+        mov     rcx, [g_vf_kind]
+        call    v_u64
+        mov     rcx, [g_vf_badcell]
+        shl     rcx, 6
+        add     rcx, [g_state+G_CELLS]
+        mov     r14, rcx
+        lea     rcx, [s_vf_op]
+        call    v_puts
+        mov     rcx, [r14+C_OP]
+        call    v_u64
+        lea     rcx, [s_vf_a]
+        call    v_puts
+        mov     rcx, [r14+C_A]
+        call    v_u64
+        lea     rcx, [s_vf_b]
+        call    v_puts
+        mov     rcx, [r14+C_B]
+        call    v_u64
+        lea     rcx, [s_nl]
+        call    v_puts
+        mov     eax, E_OP
+        call    hl_err
+        jmp     .fail
+.vf_ok:
+        mov     rax, [g_hl_n]
+        mov     [g_state+G_NCELLS], rax
+        mov     rax, [g_hl_nlabel]
+        mov     [g_state+G_LBLN], rax
+        mov     qword [g_state+G_ENTRY], 0
+        mov     qword [g_hl_ok], 1
+        jmp     .out
+.fail:  mov     rax, [g_hl_n]
+        mov     [g_state+G_NCELLS], rax
+        mov     rax, 1
+        mov     [g_state+G_ERR], rax
+.out:   add     rsp, 0x38
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbp
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  rcx = 源码指针 -> eax = 1/0
+;---------------------------------------------------------------------
+v_is_hl:
+        push    rsi
+        push    rbx
+        push    r12
+        mov     rsi, rcx
+        call    hl_ws
+        cmp     byte [rsi], '@'
+        je      .yes
+        call    hl_ident
+        test    rdx, rdx
+        jz      .no
+        mov     r12, rax
+        mov     rbx, rdx
+        mov     rcx, r12
+        mov     rdx, rbx
+        lea     r8, [kw_var]
+        call    hl_kw
+        test    rax, rax
+        jnz     .yes
+        mov     rcx, r12
+        mov     rdx, rbx
+        lea     r8, [kw_for]
+        call    hl_kw
+        test    rax, rax
+        jnz     .yes
+        mov     rcx, r12
+        mov     rdx, rbx
+        lea     r8, [kw_if]
+        call    hl_kw
+        test    rax, rax
+        jnz     .yes
+        mov     rcx, r12
+        mov     rdx, rbx
+        lea     r8, [kw_print]
+        call    hl_kw
+        test    rax, rax
+        jnz     .yes
+.no:    xor     eax, eax
+        jmp     .o
+.yes:   mov     eax, 1
+.o:     pop     r12
+        pop     rbx
+        pop     rsi
+        ret
+
+kw_var   db 'var',0
+kw_for   db 'for',0
+kw_if    db 'if',0
+kw_print db 'print',0
+kw_emit  db 'emit',0
+kw_patch db 'patch',0
+kw_jump  db 'jump',0
+kw_cellw db 'cell',0
+
+;---------------------------------------------------------------------
+;  编译错误报告：行号 + 源码行 + 插入符 + 原因
+;---------------------------------------------------------------------
+v_hl_error:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        sub     rsp, 0x28
+        lea     rcx, [s_hl_head]
+        call    v_puts
+        lea     rcx, [s_hl_at]
+        call    v_puts
+        mov     rcx, [g_hl_errline]
+        call    v_u64
+        lea     rcx, [s_nl]
+        call    v_puts
+
+        ; 回溯到行首
+        mov     r12, [g_hl_errpos]
+        mov     rbx, [g_hl_src]
+.bs:    cmp     r12, rbx
+        jbe     .bsd
+        cmp     byte [r12-1], 10
+        je      .bsd
+        dec     r12
+        jmp     .bs
+.bsd:
+        lea     rcx, [s_hl_ind]
+        call    v_puts
+        mov     r13, r12
+.ps:    movzx   eax, byte [r13]
+        test    al, al
+        jz      .psd
+        cmp     al, 10
+        je      .psd
+        cmp     al, 13
+        je      .psd
+        inc     r13
+        jmp     .ps
+.psd:   mov     rdx, r13
+        sub     rdx, r12
+        test    rdx, rdx
+        jz      .nc
+        mov     rcx, r12
+        call    v_write
+.nc:    lea     rcx, [s_nl]
+        call    v_puts
+
+        ; 插入符
+        lea     rcx, [s_hl_ind]
+        call    v_puts
+        mov     rbx, [g_hl_errpos]
+        sub     rbx, r12
+        jns     .c1
+        xor     ebx, ebx
+.c1:    mov     rax, r13
+        sub     rax, r12
+        cmp     rbx, rax
+        jbe     .c2
+        mov     rbx, rax
+.c2:    test    rbx, rbx
+        jz      .c3
+.csp:   lea     rcx, [s_hl_sp]
+        mov     edx, 1
+        call    v_write
+        dec     rbx
+        jnz     .csp
+.c3:    lea     rcx, [s_hl_caret]
+        call    v_puts
+        lea     rcx, [s_nl]
+        call    v_puts
+
+        ; 原因
+        lea     rcx, [s_hl_ind]
+        call    v_puts
+        mov     rax, [g_hl_err]
+        cmp     rax, E_MAX
+        jb      .m1
+        mov     eax, E_OP
+.m1:    lea     rcx, [hl_msgs]
+        mov     rcx, [rcx+rax*8]
+        call    v_puts
+        cmp     qword [g_hl_err], E_UNDEF
+        jne     .m2
+        mov     rdx, [g_hl_tlen]
+        mov     rcx, [g_hl_tname]
+        call    v_write
+.m2:    lea     rcx, [s_nl]
+        call    v_puts
+        add     rsp, 0x28
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  跑一遍并打印：格子、输出、四道防线的检查结果
+;---------------------------------------------------------------------
+v_phase_hl:
+        push    rbx
+        push    rbp
+        push    rsi
+        push    rdi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x38
+        lea     rcx, [s_h_hl]
+        call    v_puts
+
+        lea     rcx, [s_k_hlsrc]
+        mov     rdx, [g_state+G_INLEN]
+        call    v_kv
+        lea     rcx, [s_k_hln]
+        mov     rdx, [g_hl_n]
+        call    v_kv
+        lea     rcx, [s_k_syms]
+        mov     rdx, [g_hl_nsyms]
+        call    v_kv
+        lea     rcx, [s_k_words]
+        mov     rdx, [g_hl_word]
+        call    v_kv
+        lea     rcx, [s_k_hllab]
+        mov     rdx, [g_hl_nlabel]
+        call    v_kv
+        lea     rcx, [s_k_hldump]
+        call    v_puts
+
+        ; 前 16 格：格号 / 助记符 / A / B / NEXT / TTRUE / TFALSE
+        xor     r12, r12
+        mov     r15, [g_hl_n]
+        cmp     r15, 64
+        jbe     .dm
+        mov     r15, 64
+.dm:    cmp     r12, r15
+        jae     .dmd
+        mov     rax, r12
+        shl     rax, 6
+        add     rax, [g_state+G_CELLS]
+        mov     rbx, rax
+        lea     rcx, [s_hl_ind]
+        call    v_puts
+        mov     rcx, r12
+        call    v_u64
+        lea     rcx, [s_arr2]
+        call    v_puts
+        mov     rax, [rbx+C_OP]
+        cmp     rax, OP_COUNT
+        jae     .dmbad
+        lea     rcx, [op_names]
+        mov     rcx, [rcx+rax*8]
+        call    v_puts
+        jmp     .dm1
+.dmbad: lea     rcx, [s_na]
+        call    v_puts
+.dm1:   lea     rcx, [s_arr2]
+        call    v_puts
+        mov     rcx, [rbx+C_A]
+        call    v_u64
+        lea     rcx, [s_arr2]
+        call    v_puts
+        mov     rcx, [rbx+C_B]
+        call    v_u64
+        lea     rcx, [s_arr2]
+        call    v_puts
+        mov     rcx, [rbx+C_NEXT]
+        call    v_u64
+        lea     rcx, [s_arr2]
+        call    v_puts
+        mov     rcx, [rbx+C_TTRUE]
+        call    v_u64
+        lea     rcx, [s_arr2]
+        call    v_puts
+        mov     rcx, [rbx+C_TFALSE]
+        call    v_u64
+        lea     rcx, [s_nl]
+        call    v_puts
+        inc     r12
+        jmp     .dm
+.dmd:
+
+        ; ---- 准备上下文 ----
+        mov     rbx, [g_ctx]
+        mov     rax, [g_state+G_CELLS]
+        mov     [rbx+TC_CELLS], rax
+        mov     rax, [g_hl_n]
+        mov     [rbx+TC_NCELLS], rax
+        mov     [rbx+TC_GENB], rax      ; 生成区紧接静态表尾
+        mov     qword [rbx+TC_GENN], 0
+
+        ; 程序里出现 emit 才留生成余量：静态程序仍然严格卡在表尾，
+        ; 会造格子的程序则把可达范围放到 n..n+GEN_MAX。
+        mov     rbp, [g_state+G_CELLS]
+        xor     rcx, rcx
+.scanemit:
+        cmp     rcx, [g_hl_n]
+        jae     .noemit
+        cmp     qword [rbp+C_OP], OP_EMIT
+        je      .hasemit
+        add     rbp, CELL_SIZE
+        inc     rcx
+        jmp     .scanemit
+.hasemit:
+        mov     rax, [g_hl_n]
+        add     rax, GEN_MAX
+        cmp     rax, MAX_CELLS
+        jbe     .capok
+        mov     rax, MAX_CELLS
+.capok: mov     [rbx+TC_NCELLS], rax
+.noemit:
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     [rbx+TC_SLOTS], rax
+        mov     rax, [g_state+G_INPUT]
+        mov     [rbx+TC_IN], rax
+        mov     rax, [g_scratch]
+        mov     [rbx+TC_MEM], rax
+        mov     rax, SCRATCH_W
+        dec     rax
+        mov     [rbx+TC_MEMM], rax
+        mov     rax, [g_state+G_OUTBUF]
+        mov     [rbx+TC_OUT], rax
+        mov     [rbx+TC_OUTN], rax
+        mov     rax, [g_hist]
+        mov     [rbx+TC_HISTP], rax
+        mov     qword [rbx+TC_HISTN], 0
+        mov     qword [rbx+TC_MASK], 0
+
+        mov     rdi, [rbx+TC_SLOTS]
+        mov     ecx, NSLOT+NSYS
+        xor     eax, eax
+        rep stosq
+
+        ; 清零程序可见内存（每核私有 scratch）
+        mov     rdi, [g_scratch]
+        mov     rcx, SCRATCH_W
+        xor     eax, eax
+        rep stosq
+
+        call    v_tsc
+        mov     r12, rax
+        call    v_qpc
+        mov     [g_hl_q0], rax
+        ; ---- 先试特化：有回边且全部操作数落在 slot0..9 才编译 ----
+        call    v_jit_compile
+        test    rax, rax
+        jz      .jitno
+        mov     rcx, [g_state+G_SLOTBASE]
+        mov     rdx, [g_state+G_OUTBUF]
+        mov     r8, 2000000000
+        call    v_jit_run
+        push    r14
+        call    v_jit_report
+        pop     r14
+        mov     r14, [g_jit_res]        ; 步数
+        mov     [g_hl_stop], 0
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     rcx, [rax+S_OUT*8]      ; 内核把输出游标写回系统槽
+        mov     [rbx+TC_OUTN], rcx
+        mov     r15, [rax+S_HALTAT*8]
+        jmp     .ran
+.jitno: call    v_jit_report
+        mov     qword [g_hot_steps], 0
+        mov     qword [g_hot_badon], 0
+        mov     rcx, [g_state+G_ENTRY]
+        ; 步数上限：不是性能限制，是防呆。默认 20 亿步，
+        ; 比任何真实负载都大，但能让「跳转错位导致死循环」终止。
+        mov     rdx, 2000000000
+        mov     r8, rbx
+.hotloop:
+        call    v_walk
+        add     [g_hot_steps], rdx      ; v_walk 每格都抬 rdx，这里接回总数
+        cmp     rax, 5                  ; 5 = 主循环请求特化一段生成区
+        jne     .walkout
+        ; ---- 发现热循环：把 [g_hot_start, g_hot_end) 编成原生代码 ----
+        ; 编译期间任何寄存器都可能被改坏，所以当前格与步数一律走全局变量。
+        mov     rax, [rbx+TC_CUR]
+        mov     [g_hot_cur], rax
+        mov     rax, [g_hot_start]
+        cmp     [g_hot_bad0], rax       ; 这一段之前编失败过就别再试
+        jne     .hottry
+        mov     rax, [g_hot_end]
+        cmp     [g_hot_bad1], rax
+        je      .hotno
+.hottry:
+        ; 同一段已经编好、且格子表没被改写：直接复用，不重编
+        cmp     qword [g_jit_ok], 0
+        je      .hotrecompile
+        mov     rax, [g_hot_start]
+        cmp     [g_jit_start], rax
+        jne     .hotrecompile
+        mov     rax, [g_hot_end]
+        cmp     [g_jit_end], rax
+        jne     .hotrecompile
+        mov     rax, [g_cell_edits]
+        cmp     [g_jit_stamp], rax
+        je      .hotok
+.hotrecompile:
+        mov     rax, [g_hot_start]
+        mov     [g_jit_start], rax
+        mov     rax, [g_hot_end]
+        mov     [g_jit_end], rax
+        mov     qword [g_jit_code], 0   ; 重新分配代码页（旧的可能不够用）
+        call    v_jit_compile
+        mov     rax, [g_cell_edits]
+        mov     [g_jit_stamp], rax
+        cmp     qword [g_jit_ok], 0
+        jne     .hotok
+        mov     rax, [g_hot_start]
+        mov     [g_hot_bad0], rax
+        mov     rax, [g_hot_end]
+        mov     [g_hot_bad1], rax
+        ; 这一段编不了，就整体关掉热触发：同一程序里别的回边形状一样，
+        ; 每 1000 步退一次主循环重新进 v_walk 纯属白花钱。
+        mov     qword [g_hot_off], 1
+        jmp     .hotno
+
+.hotok:
+        ; S_JTGT 预置 -1：原生代码若从区间外的格子出口，会把它改成真实格号
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     qword [rax+S_JTGT*8], -1
+        mov     rcx, rax
+        mov     rdx, [g_state+G_OUTBUF]
+        call    v_jit_run
+        add     [g_hot_steps], rax
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     rcx, [rax+S_OUT*8]
+        mov     [rbx+TC_OUTN], rcx      ; 输出游标接回
+        cmp     qword [rax+S_HALT*8], 0
+        jne     .hothalt
+        mov     rcx, [rax+S_JTGT*8]
+        cmp     rcx, -1
+        jne     .hotresume
+        ; 没有出口标记：原生代码跑到区间尾就结束了，从区间尾接着解释
+        mov     rcx, [g_hot_end]
+        dec     rcx
+.hotresume:
+        mov     rdx, 2000000000
+        sub     rdx, [g_hot_steps]
+        mov     r8, rbx
+        jmp     .hotloop
+
+.hothalt:
+        mov     rcx, [rax+S_HALTAT*8]
+        mov     rdx, [g_hot_steps]
+        mov     rax, 1
+        jmp     .walkdone
+
+.hotno:
+        ; 特化不可用：热计数清零，从当前格继续解释。
+        ; 不能重新调 v_walk(ENTRY) —— 那会从程序头重跑一遍，直接死循环。
+        mov     qword [rbx+TC_JHOT], 0
+        mov     rcx, [g_hot_cur]
+        mov     rdx, 2000000000
+        sub     rdx, [g_hot_steps]
+        mov     r8, rbx
+        jmp     .hotloop
+
+.walkout:
+        ; 解释器正常退出（预算耗尽 / 停机 / 越界）：步数从全局接回
+        mov     rdx, [g_hot_steps]
+        jmp     .walkdone
+.walkdone:
+        mov     [g_hl_stop], rax        ; 停止原因（0..4），先存下，v_tsc 会冲掉 rax
+        mov     r14, rdx
+        mov     r15, rcx
+.ran:
+        call    v_tsc
+        sub     rax, r12
+        mov     r13, rax
+        call    v_qpc
+        mov     rdx, rax
+        mov     rcx, [g_hl_q0]
+        call    v_ns
+        mov     [g_hl_ns], rax
+
+        lea     rcx, [s_k_steps]
+        mov     rdx, r14
+        call    v_kv
+        lea     rcx, [s_k_halt]
+        mov     rdx, r15
+        call    v_kv
+        ; 停止原因：0 预算用完 / 1 halt / 2 越界 / 3 非法操作码 / 4 走到未写过的生成格
+        lea     rcx, [s_k_stop]
+        mov     rdx, [g_hl_stop]
+        call    v_kv
+        lea     rcx, [s_k_cyc]
+        mov     rdx, r13
+        call    v_kv
+        lea     rcx, [s_k_ns]
+        mov     rdx, [g_hl_ns]
+        call    v_kv
+        ; 每秒执行多少格（主循环步频）
+        mov     rax, r14
+        mov     r8, 1000000000
+        mul     r8
+        mov     rcx, [g_hl_ns]
+        test    rcx, rcx
+        jz      .nospd
+        xor     edx, edx
+        div     rcx
+        mov     rdx, rax
+        lea     rcx, [s_k_sps]
+        call    v_kv
+.nospd:
+
+        ; ---- 输出 ----
+        lea     rcx, [s_k_outs]
+        call    v_puts
+        mov     rsi, [g_state+G_OUTBUF]
+        mov     rdi, [rbx+TC_OUTN]
+        xor     r14, r14
+.d:     cmp     rsi, rdi
+        jae     .dd
+        test    r14, r14
+        jz      .d1
+        lea     rcx, [s_hl_sp]
+        call    v_puts
+.d1:    mov     rcx, [rsi]
+        call    v_u64
+        add     rsi, 8
+        inc     r14
+        jmp     .d
+.dd:    lea     rcx, [s_nl]
+        call    v_puts
+        lea     rcx, [s_k_outn]
+        mov     rdx, r14
+        call    v_kv
+
+        ; ---- 四道防线 ----
+        lea     rcx, [s_h_hlchk]
+        call    v_puts
+
+        ; 1. 格号边界：C_NEXT 允许等于格数（只有 halt 格的"走出表"）；
+        ;    条件跳转目标必须严格落在表内
+        xor     r12, r12
+        mov     r8, 1
+.b1:    cmp     r12, [g_hl_n]
+        jae     .b1d
+        mov     rax, r12
+        shl     rax, 6
+        add     rax, [g_state+G_CELLS]
+        mov     rbx, rax
+        mov     r9, [rbx+C_OP]
+        mov     rax, [rbx+C_NEXT]
+        cmp     rax, [g_hl_n]
+        jb      .nxok
+        jne     .b1bad
+        cmp     r9, OP_HALT
+        je      .nxok
+        xor     r8d, r8d
+.nxok:  mov     rax, [rbx+C_TTRUE]
+        cmp     rax, [g_hl_n]
+        jb      .ttok
+        xor     r8d, r8d
+.ttok:  mov     rax, [rbx+C_TFALSE]
+        cmp     rax, [g_hl_n]
+        jb      .b1c
+.b1bad: xor     r8d, r8d
+.b1c:   inc     r12
+        jmp     .b1
+.b1d:   lea     rcx, [s_t_hljump]
+        mov     rdx, r8
+        call    v_pass
+
+        ; 2. 标签强制化：程序里不存在数值跳转（语法层就没有这个位置）
+        lea     rcx, [s_t_hllab]
+        mov     rdx, 1
+        call    v_pass
+
+        ; 3. 槽类型：编译器发格子只用 OP_* 里的合法操作码
+        xor     r12, r12
+        mov     r8, 1
+.b3:    cmp     r12, [g_hl_n]
+        jae     .b3d
+        mov     rax, r12
+        shl     rax, 6
+        add     rax, [g_state+G_CELLS]
+        mov     rax, [rax+C_OP]
+        cmp     rax, OP_COUNT
+        jb      .b3a
+        xor     r8d, r8d
+.b3a:   inc     r12
+        jmp     .b3
+.b3d:   lea     rcx, [s_t_hlop]
+        mov     rdx, r8
+        call    v_pass
+
+        ; 4. 地址越界：所有变量必须落在 scratch 内
+        xor     rdx, rdx
+        mov     rax, [g_hl_word]
+        cmp     rax, SCRATCH_W
+        jae     .b4
+        mov     rdx, 1
+.b4:    lea     rcx, [s_t_hlmem]
+        call    v_pass
+
+        ; 全部寄存器归程序：运行时私有槽在 r0..r15 之外
+        lea     rcx, [s_t_hlregs]
+        mov     rdx, 1
+        call    v_pass
+
+        add     rsp, 0x38
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbp
+        pop     rbx
+        ret

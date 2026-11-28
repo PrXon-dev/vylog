@@ -1,0 +1,753 @@
+;=====================================================================
+;  Vylog 64  —  集象语言运行时与编译器
+;  FASM / Windows x64 (Win64 ABI)
+;
+;  ------------------------------------------------------------------
+;  这份文件就是语言规范。
+;
+;  1. 程序 = 一张格子表。每格 64 字节，正好一条 cache line。
+;     没有对象，没有指针图，运行时不做符号查找。
+;     程序只能在这张表上走。
+;
+;  2. 位置是格号，不是内存地址。跳转 = 改写格号。越界 = 非法。
+;
+;  3. 顺序执行：C_NEXT 指向下一格。
+;     静态跳转：编译器把目标格号直接写进 C_NEXT。
+;     动态条件跳转：从 C_TTRUE / C_TFALSE 两个格号里选一个。
+;     ——"根据动态条件跳转到表格上的顺序点，一格格的跳"。
+;
+;  4. 主循环是一张可写的处理器表 op_table（.data 段）。
+;     换掉某操作码的处理器 = 就地改写这门语言的语义。
+;     编译期的查表结果被摊平进格子：标签已变成格号，不留符号。
+;
+;  5. 倍数兜底：每次 save 只做 C_VER+1，历史顺序追加，永不覆写。
+;
+;  格布局 (64 B)
+;     +0  C_OP    操作码
+;     +8  C_A     操作数 A（寄存器号）
+;     +16 C_B     操作数 B（寄存器号或立即数）
+;     +24 C_NEXT  下一格格号
+;     +32 C_VER   版本号（只 +1）
+;     +40 C_TTRUE 条件为真的目标格号
+;     +48 C_TFALSE条件为假的目标格号
+;     +56 C_AUX   预留
+;=====================================================================
+
+format PE64 CONSOLE
+entry start
+
+CELL_SIZE   = 64
+C_OP        = 0
+C_A        = 8
+C_B        = 16
+C_NEXT      = 24
+C_VER      = 32
+C_TTRUE    = 40
+C_TFALSE   = 48
+C_AUX       = 56
+
+NSLOT       = 16            ; r0..r15, all visible to the program
+NSYS        = 6             ; runtime-private slots, carved off past the user's own
+MAX_CELLS   = 1 SHL 14
+MAX_LABELS  = 512
+MAX_OUTS    = 1 SHL 18
+MAX_INPUT   = 1 SHL 20      ; 1048576 rows = 8 MB; divides by 8 cores into 131072 each
+MAX_WORKERS = 8
+MAX_SRC     = 1 SHL 20
+MAX_STEPS   = 1 SHL 24
+MAX_HIST    = 1 SHL 20      ; per-thread; 16 MB each, 8 threads = 128 MB
+MAX_CHUNK   = 1 SHL 20
+SCRATCH_W   = 1 SHL 16      ; 64K words of program-visible scratch memory per core      ; read-back chunk for the snapshot verification
+JX_CSIZE    = 208           ; .jxstate: 80-byte header + 16 slots
+
+OP_NOP      = 0
+OP_LDI      = 1
+OP_MOV      = 2
+OP_ADD      = 3
+OP_ADDI     = 4
+OP_SUB      = 5
+OP_MUL      = 6
+OP_JMP      = 7
+OP_JZ       = 8
+OP_JNZ      = 9
+OP_OUT      = 10
+OP_SAVE     = 11
+OP_HALT     = 12
+OP_INC      = 13
+OP_DEC      = 14
+OP_LDIN     = 15
+OP_CMP      = 16
+OP_LT       = 17
+OP_LDIW     = 18
+OP_STW      = 19
+OP_LDW      = 20
+OP_LDA      = 21
+OP_STA      = 22
+OP_LDAX     = 23
+OP_STAX     = 24
+OP_DIV      = 25
+OP_MADD     = 26
+OP_MADDI    = 27
+OP_MULI     = 28
+OP_MOD      = 29
+OP_MODI     = 30
+; ---- 程序即数据：运行期往格子里写字、往表尾追加格子、跳到算出来的格号 ----
+OP_EMIT     = 31            ; 追加一格：A=槽(操作码) B=槽(A值) TTRUE=槽(B值) TFALSE=槽(收新格号)
+OP_PATCH    = 32            ; 改一格的一个字段：A=槽(格号) B=槽(字段0..7) TTRUE=槽(新值)
+OP_JMPI     = 33            ; 跳到 A 槽里放着的格号（不是内存地址）
+OP_COUNT    = 34
+
+GEN_MAX     = 4096          ; 运行期最多能长出多少格（防止把表撑爆）
+JIT_HOT     = 1000          ; 同一 jmpi 目标跳进来多少次后尝试特化那段生成区
+
+F_NONE      = 0
+F_LABEL     = 1
+F_RI        = 2
+F_RR        = 3
+F_R         = 4
+
+;------------------------- 全局 -------------------------
+G_CELLS     = 0
+G_NCELLS    = 8
+G_SRC       = 16
+G_LABELS    = 24
+G_LBLN      = 32
+G_OUTBUF    = 40
+G_STDOUT    = 48                    ; 注意：与 G_T0 相邻，需 8 字节对齐
+G_IOB       = 56
+G_NUMBUF    = 64
+G_TSC_HZ    = 96
+G_FLAG      = 104
+G_ERR       = 112
+G_INPUT     = 120
+G_INLEN     = 128
+G_PATHBUF   = 136
+G_SLOTBASE  = 400
+G_CTX       = 408   ; unused shadow
+G_QPCF      = 416
+G_ENTRY     = 424
+G_SRCNAME   = 432
+G_WORKERS   = 440
+G_CELLCOPY  = 448
+G_NTHREADS  = 456
+G_CYC       = 464
+G_SNS       = 472
+G_MNS       = 480
+G_STEPS1    = 488
+G_STEPS2    = 496
+G_SUM1      = 504
+G_CNT1      = 512
+G_SUM2      = 520
+G_CNT2      = 528
+G_CKSTEPS   = 536
+G_CKSUM     = 544
+G_CKOK      = 552
+G_MATCH     = 560
+G_T0        = 568
+G_T1        = 576
+G_LOOPCELL  = 584
+G_DONECELL  = 592
+G_LDINCELL  = 600
+G_SAVECELL  = 608
+G_NVER      = 616
+G_ROUNDS    = 624
+G_SPACES    = 640
+G_ILEN      = 632
+
+; 上下文（每线程私有）
+TC_IN       = 0
+TC_INPOS    = 8
+TC_OUT      = 16
+TC_OUTN     = 24
+TC_CUR      = 32
+TC_FLAG     = 40
+TC_STEPS    = 48
+TC_SLOTS    = 56
+TC_CELLS    = 64
+TC_TSC0     = 72
+TC_TSC1     = 80
+TC_CPU      = 88
+TC_HALT     = 96
+TC_SEQ      = 104
+TC_ACK      = 112
+TC_QUIT     = 120
+TC_MASK     = 128
+TC_EVT      = 136
+TC_HISTN    = 144
+TC_HISTP    = 152
+TC_NCELLS   = 160
+TC_MEM      = 168
+TC_MEMM     = 176
+TC_GENB     = 184   ; 生成区的第一格（= 编译结束时的格数）
+TC_GENN     = 192   ; 已经生成了几格
+TC_JHOT    = 200   ; 生成区热循环计数
+TC_JTGT    = 208   ; 待编译区间的末尾（不含）
+TC_JEND    = 216   ; 待编译区间的起点（循环头）
+TC_RESUME  = 224   ; 恢复解释时的起始格
+TC_RESST   = 232   ; 恢复解释时已走过的步数
+TC_SIZE     = 240
+
+; 标签记录
+L_NAME      = 0
+L_HASH      = 24
+L_CELL      = 32
+L_SIZE      = 40
+
+STD_OUTPUT_HANDLE = -11
+GENERIC_WRITE_    = 40000000h
+GENERIC_READ_     = 80000000h
+CREATE_ALWAYS_    = 2
+OPEN_EXISTING_    = 3
+FILE_ATTR_NORMAL  = 80h
+
+section '.text' code readable executable
+
+;=====================================================================
+;  入口
+;=====================================================================
+start:
+        and     rsp, -16
+        sub     rsp, 0x40
+
+        mov     ecx, 65001
+        call    [k_SetConsoleOutputCP]
+        mov     ecx, STD_OUTPUT_HANDLE
+        call    [k_GetStdHandle]
+        mov     [g_state+G_STDOUT], rax
+
+        lea     rcx, [g_qpcf]
+        call    [k_QueryPerformanceFrequency]
+        mov     rax, [g_qpcf]
+        mov     [g_state+G_QPCF], rax
+
+        mov     rcx, MAX_CELLS*CELL_SIZE
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_CELLS], rax
+
+        mov     rcx, MAX_LABELS*L_SIZE
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_LABELS], rax
+
+        mov     rcx, MAX_SRC
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_SRC], rax
+
+        mov     rcx, MAX_WORKERS*MAX_OUTS*8   ; one private segment per core
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_OUTBUF], rax
+
+        mov     rcx, MAX_INPUT*8
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_INPUT], rax
+
+        mov     rcx, (NSLOT+NSYS)*8*MAX_WORKERS
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_SLOTBASE], rax
+
+        mov     rcx, MAX_WORKERS*TC_SIZE
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_WORKERS], rax
+
+        mov     rcx, MAX_WORKERS*MAX_HIST*16   ; one private version history per core
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_hist], rax
+
+        mov     rcx, MAX_WORKERS*SCRATCH_W*8
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_scratch], rax
+
+        mov     rcx, MAX_CHUNK
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_chunk], rax
+
+        mov     rcx, TC_SIZE
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_ctx], rax
+
+        ; 每线程一份私有格子表：多核时不存在任何共享写
+        mov     rcx, MAX_WORKERS*MAX_CELLS*CELL_SIZE
+        call    v_alloc
+        test    rax, rax
+        jz      .oom
+        mov     [g_state+G_CELLCOPY], rax
+
+        call    v_banner
+        call    v_calib
+
+        call    v_cmdline
+        mov     rcx, [g_state+G_SRC]
+        mov     rdx, [g_state+G_INLEN]
+        test    rdx, rdx
+        jnz     .have_src
+        lea     rcx, [prog_builtin]
+        call    v_strlen
+        mov     rdx, rax
+        lea     rcx, [prog_builtin]
+.have_src:
+        ; 源码是高层语法还是旧汇编语法？看一眼首个关键字就知道。
+        push    rcx
+        push    rdx
+        call    v_is_hl
+        pop     rdx
+        pop     rcx
+        test    eax, eax
+        jnz     .hlpath
+
+        call    v_compile
+        mov     rcx, [g_state+G_ERR]
+        test    rcx, rcx
+        jnz     .cerr
+
+        call    v_show_program
+
+        cmp     qword [g_state+G_FLAG], 0
+        je      .no_patch
+        lea     rax, [h_add_counted]
+        lea     rcx, [op_table]
+        mov     [rcx+OP_ADD*8], rax
+        lea     rcx, [s_patched]
+        call    v_puts
+.no_patch:
+        call    v_make_input
+
+        call    v_phase_single
+        call    v_phase_snap
+        call    v_phase_ckpt
+        call    v_phase_ckfile
+        call    v_phase_shards
+        call    v_phase_jump
+        call    v_phase_report
+
+        xor     ecx, ecx
+        call    [k_ExitProcess]
+
+;------------------- 高层语法路径 -------------------
+.hlpath:
+        call    v_make_input
+        mov     rcx, [g_state+G_SRC]
+        mov     rdx, [g_state+G_INLEN]
+        call    v_compile_hl
+        cmp     qword [g_hl_ok], 0
+        je      .hlerr
+        call    v_phase_hl
+        xor     ecx, ecx
+        call    [k_ExitProcess]
+.hlerr: call    v_hl_error
+        mov     ecx, 2
+        call    [k_ExitProcess]
+
+.oom:
+        lea     rcx, [s_oom]
+        call    v_fatal
+.cerr:
+        lea     rcx, [s_cerr]
+        call    v_puts
+        mov     rcx, [g_state+G_ERR]
+        call    v_fatal
+
+;=====================================================================
+;  基础设施
+;=====================================================================
+v_alloc:
+        sub     rsp, 0x28
+        mov     rdx, rcx
+        xor     ecx, ecx
+        mov     r8d, 3000h
+        mov     r9d, 4
+        call    [k_VirtualAlloc]
+        add     rsp, 0x28
+        ret
+
+v_tsc:
+        lfence
+        rdtsc
+        shl     rdx, 32
+        or      rax, rdx
+        ret
+
+v_calib:
+        push    rbx
+        push    rbp
+        sub     rsp, 0x38
+        call    v_tsc
+        mov     rbx, rax
+        lea     rcx, [rsp+0x20]
+        call    [k_QueryPerformanceCounter]
+.spin:  lea     rcx, [rsp+0x28]
+        call    [k_QueryPerformanceCounter]
+        mov     rax, [rsp+0x28]
+        sub     rax, [rsp+0x20]
+        cmp     rax, 160000
+        jb      .spin
+        call    v_tsc
+        sub     rax, rbx
+        mov     rbp, rax
+        mov     rax, rbp
+        mov     rcx, 10000000
+        mul     rcx
+        mov     rcx, [rsp+0x28]
+        sub     rcx, [rsp+0x20]
+        xor     edx, edx
+        div     rcx
+        mov     [g_state+G_TSC_HZ], rax
+        add     rsp, 0x38
+        pop     rbp
+        pop     rbx
+        ret
+
+v_qpc:
+        sub     rsp, 0x28
+        lea     rcx, [rsp+0x20]
+        call    [k_QueryPerformanceCounter]
+        mov     rax, [rsp+0x20]
+        add     rsp, 0x28
+        ret
+
+; rcx = t0, rdx = t1 -> rax = ns
+v_ns:
+        mov     rax, rdx
+        sub     rax, rcx
+        jns     .pos
+        xor     eax, eax
+.pos:   mov     rcx, 1000000000
+        mul     rcx
+        mov     rcx, [g_state+G_QPCF]
+        test    rcx, rcx
+        jz      .z
+        xor     edx, edx
+        div     rcx
+        ret
+.z:     xor     eax, eax
+        ret
+
+v_write:
+        sub     rsp, 0x28
+        mov     r8, rdx
+        mov     rdx, rcx
+        mov     rcx, [g_state+G_STDOUT]
+        lea     r9, [g_state+G_IOB]
+        mov     qword [rsp+0x20], 0
+        call    [k_WriteFile]
+        add     rsp, 0x28
+        ret
+
+v_puts:
+        push    rbx
+        push    rbp
+        sub     rsp, 0x28
+        mov     rbx, rcx
+        mov     rbp, rcx
+.scan:  cmp     byte [rbp], 0
+        je      .found
+        inc     rbp
+        jmp     .scan
+.found: mov     rdx, rbp
+        sub     rdx, rbx
+        jz      .out
+        mov     rcx, rbx
+        call    v_write
+.out:   add     rsp, 0x28
+        pop     rbp
+        pop     rbx
+        ret
+
+v_strlen:
+        xor     rax, rax
+.l:     cmp     byte [rcx+rax], 0
+        je      .d
+        inc     rax
+        jmp     .l
+.d:     ret
+
+v_u64:
+        push    rbx
+        sub     rsp, 0x20
+        lea     rbx, [g_state+G_NUMBUF+31]
+        mov     rax, rcx
+        mov     r9d, 10
+.dig:   xor     edx, edx
+        div     r9
+        add     dl, '0'
+        dec     rbx
+        mov     [rbx], dl
+        test    rax, rax
+        jnz     .dig
+        lea     rdx, [g_state+G_NUMBUF+31]
+        sub     rdx, rbx
+        mov     rcx, rbx
+        call    v_write
+        add     rsp, 0x20
+        pop     rbx
+        ret
+
+v_hex:
+        push    rbx
+        sub     rsp, 0x20
+        lea     rbx, [g_state+G_NUMBUF+16]
+        mov     rax, rcx
+        mov     ecx, 16
+.hd:    mov     rdx, rax
+        and     edx, 15
+        cmp     dl, 10
+        jb      .d0
+        add     dl, 'a'-10
+        jmp     .d1
+.d0:    add     dl, '0'
+.d1:    dec     rbx
+        mov     [rbx], dl
+        shr     rax, 4
+        dec     ecx
+        jnz     .hd
+        lea     rcx, [s_0x]
+        call    v_puts
+        lea     rdx, [g_state+G_NUMBUF+16]
+        sub     rdx, rbx
+        mov     rcx, rbx
+        call    v_write
+        add     rsp, 0x20
+        pop     rbx
+        ret
+
+v_kv:
+        push    rbx
+        push    rbp
+        sub     rsp, 0x28
+        mov     rbx, rdx
+        mov     rbp, rcx
+        call    v_puts
+        lea     rcx, [s_colon]
+        call    v_puts
+        mov     rcx, rbx
+        call    v_u64
+        lea     rcx, [s_nl]
+        call    v_puts
+        add     rsp, 0x28
+        pop     rbp
+        pop     rbx
+        ret
+
+v_kvhex:
+        push    rbx
+        push    rbp
+        sub     rsp, 0x28
+        mov     rbx, rdx
+        mov     rbp, rcx
+        call    v_puts
+        lea     rcx, [s_colon]
+        call    v_puts
+        mov     rcx, rbx
+        call    v_hex
+        lea     rcx, [s_nl]
+        call    v_puts
+        add     rsp, 0x28
+        pop     rbp
+        pop     rbx
+        ret
+
+; rcx = label, rdx = 1/0
+v_pass:
+        push    rbx
+        push    rbp
+        sub     rsp, 0x28
+        mov     rbx, rcx
+        mov     rbp, rdx
+        call    v_puts
+        lea     rcx, [s_colon]
+        call    v_puts
+        test    rbp, rbp
+        jz      .no
+        lea     rcx, [s_yes]
+        call    v_puts
+        jmp     .o
+.no:    lea     rcx, [s_no]
+        call    v_puts
+.o:     lea     rcx, [s_nl]
+        call    v_puts
+        add     rsp, 0x28
+        pop     rbp
+        pop     rbx
+        ret
+
+v_fatal:
+        push    rbx
+        sub     rsp, 0x20
+        mov     rbx, rcx
+        mov     rcx, rbx
+        call    v_puts
+        lea     rcx, [s_nl]
+        call    v_puts
+        mov     ecx, 2
+        call    [k_ExitProcess]
+        add     rsp, 0x20
+        pop     rbx
+        ret
+
+v_banner:
+        sub     rsp, 0x28
+        lea     rcx, [s_banner]
+        call    v_puts
+        add     rsp, 0x28
+        ret
+
+;=====================================================================
+;  命令行
+;=====================================================================
+v_cmdline:
+        push    rbx
+        push    rsi
+        push    r12
+        sub     rsp, 0x20
+        call    [k_GetCommandLineA]
+        mov     rsi, rax
+        xor     r12, r12
+.arg:   movzx   eax, byte [rsi]
+        test    al, al
+        jz      .done
+        cmp     al, ' '
+        je      .sp
+        cmp     al, 9
+        je      .sp
+        inc     r12
+        cmp     r12, 1
+        je      .skiparg
+        cmp     al, '-'
+        jne     .bare
+        movzx   eax, byte [rsi+1]
+        or      al, 20h
+        cmp     al, 'f'
+        je      .file
+        cmp     al, 'p'
+        je      .patch
+        jmp     .skiparg
+.patch: mov     qword [g_state+G_FLAG], 1
+        add     rsi, 2
+        jmp     .arg
+.file:  add     rsi, 2
+        call    v_ws
+        mov     rbx, rsi
+.toend: movzx   eax, byte [rsi]
+        test    al, al
+        jz      .rd
+        cmp     al, ' '
+        je      .rd
+        inc     rsi
+        jmp     .toend
+.rd:    mov     rcx, rbx
+        call    v_read_file
+        jmp     .arg
+.bare:  mov     rbx, rsi
+.b2:    movzx   eax, byte [rsi]
+        test    al, al
+        jz      .b3
+        cmp     al, ' '
+        je      .b3
+        inc     rsi
+        jmp     .b2
+.b3:    mov     rcx, rbx
+        call    v_read_file
+        jmp     .arg
+.skiparg:
+.s:     movzx   eax, byte [rsi]
+        test    al, al
+        jz      .done
+        cmp     al, ' '
+        je      .sp
+        inc     rsi
+        jmp     .s
+.sp:    inc     rsi
+        jmp     .arg
+.done:  add     rsp, 0x20
+        pop     r12
+        pop     rsi
+        pop     rbx
+        ret
+
+
+v_read_file:
+        push    rbx
+        push    rsi
+        push    rdi
+        push    r12
+        push    r13
+        sub     rsp, 0x30
+        mov     rbx, rcx
+        lea     rdi, [g_state+G_PATHBUF]
+        mov     rsi, rbx
+.cp:    movzx   eax, byte [rsi]
+        test    al, al
+        jz      .cpe
+        cmp     al, ' '
+        je      .cpe
+        mov     [rdi], al
+        inc     rdi
+        inc     rsi
+        jmp     .cp
+.cpe:   mov     byte [rdi], 0
+
+        lea     rcx, [g_state+G_PATHBUF]
+        mov     edx, GENERIC_READ_
+        xor     r8d, r8d
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], OPEN_EXISTING_
+        mov     qword [rsp+0x28], FILE_ATTR_NORMAL
+        call    [k_CreateFileA]
+        cmp     rax, -1
+        je      .nofile
+        mov     r12, rax
+        mov     rcx, r12
+        xor     edx, edx
+        call    [k_GetFileSize]
+        mov     r13, rax
+        cmp     r13, MAX_SRC-1
+        jb      .ok
+        mov     r13, MAX_SRC-1
+.ok:    mov     rcx, r12
+        mov     rdx, [g_state+G_SRC]
+        mov     r8d, r13d
+        lea     r9, [g_state+G_IOB]
+        mov     qword [rsp+0x20], 0
+        call    [k_ReadFile]
+        mov     rax, [g_state+G_SRC]
+        mov     byte [rax+r13], 0
+        mov     [g_state+G_INLEN], r13
+        mov     rcx, r12
+        call    [k_CloseHandle]
+        lea     rcx, [s_srcfile]
+        call    v_puts
+        lea     rcx, [g_state+G_PATHBUF]
+        call    v_puts
+        lea     rcx, [s_nl]
+        call    v_puts
+        jmp     .out
+.nofile:
+        lea     rcx, [s_nofile]
+        call    v_fatal
+.out:   add     rsp, 0x30
+        pop     r13
+        pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbx
+        ret

@@ -1,0 +1,16 @@
+# 构建产物
+src/vylog.exe
+src/jixiang64.exe
+src/vylog_all.asm
+bench_vs/*.exe
+*.exe
+!tools/FASM.EXE
+
+# 运行期状态（断点续传 / 版本快照）
+*.jxstate
+*.jxsnap
+
+# 临时
+*.log
+*.heapsnapshot
+__pycache__/

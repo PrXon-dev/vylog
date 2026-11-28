@@ -1,0 +1,723 @@
+
+;=====================================================================
+;  grid handlers: the main loop's op_table
+;
+;    in  rdi = current cell pointer, rbx = slot base, r15 = cell number
+;    out rax = next cell number
+;  handlers may clobber rax rcx rdx r8 r9, must preserve
+;  rbx rbp rsi rdi r12 r13 r14 r15
+;=====================================================================
+; runtime-private slots live past the program's own r0..r15
+S_IN     = NSLOT+0          ; input base
+S_IMASK  = NSLOT+1          ; input index mask
+S_HALT   = NSLOT+2          ; halt flag
+S_HALTAT = NSLOT+3          ; cell that halted
+S_OUT    = NSLOT+4          ; output cursor
+S_JTGT   = NSLOT+5          ; jmpi 退出解释器时交出的目标格号
+
+h_nop:
+        ; 「真 nop」和「生成区里还没写过的空格」都是 op==0，区别只在位置：
+        ; 没写过的格子必然在生成区起点之后。这条判断从分派点搬到这里，
+        ; 热路径就只剩一条无条件间接跳转。
+        cmp     r15, [rbp+TC_GENB]
+        jae     vw_stray
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_ldi:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     [rbx+rax*8], rdx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_mov:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]
+        mov     [rbx+rax*8], rcx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_add:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]
+        add     [rbx+rax*8], rcx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; swapped in by -p: same semantics, but counts how often it ran
+h_add_counted:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]
+        add     [rbx+rax*8], rcx
+        inc     qword [g_ADD_HITS]
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_addi:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        add     [rbx+rax*8], rdx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_sub:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]
+        sub     [rbx+rax*8], rcx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_mul:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]
+        mov     r8, [rbx+rax*8]
+        imul    r8, rcx
+        mov     [rbx+rax*8], r8
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 取模：A = A mod B；除数为 0 时 A 不变（不触发 #DE）
+h_mod:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        mov     rcx, [rbx+rcx*8]         ; 除数
+        test    rcx, rcx
+        jz      .zero
+        mov     r8, [rbx+rax*8]          ; 被除数
+        mov     rax, r8
+        cqo
+        idiv    rcx
+        mov     r9, [rdi+C_A]            ; idiv 破坏 rdx，先把余数挪走
+        mov     [rbx+r9*8], rdx
+.zero:  lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 取模立即数：A = A mod imm（imm 在 C_B）；imm=0 时 A 不变
+h_modi:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        test    rcx, rcx
+        jz      .zero
+        mov     r8, [rbx+rax*8]
+        mov     rax, r8
+        cqo
+        idiv    rcx
+        mov     r9, [rdi+C_A]
+        mov     [rbx+r9*8], rdx
+.zero:  lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 乘立即数：A = A * imm（A 是槽号，imm 在 C_B）
+h_muli:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rax*8]
+        imul    rcx, rdx
+        mov     [rbx+rax*8], rcx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 乘加融合：A = A + B*C（三个都是槽号），一条格子完成
+h_madd:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rdi+C_TTRUE]      ; 第三个操作数借 TTRUE 字段
+        mov     r8, [rbx+rdx*8]
+        imul    r8, [rbx+rcx*8]
+        add     [rbx+rax*8], r8
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 乘立即数加：A = A + B*imm
+h_maddi:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rdi+C_TTRUE]
+        mov     r8, [rbx+rdx*8]
+        imul    r8, rcx
+        add     [rbx+rax*8], r8
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 有符号整除：A = A / B；除数为 0 时结果为 0（不触发 #DE）
+h_div:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]         ; 除数
+        test    rcx, rcx
+        jz      .zero
+        mov     r8, [rbx+rax*8]          ; 被除数
+        mov     rax, r8
+        cqo
+        idiv    rcx
+        mov     rdx, [rdi+C_A]           ; idiv 破坏 rdx，重取目标槽号
+        mov     [rbx+rdx*8], rax
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+.zero:  mov     rdx, [rdi+C_A]
+        mov     qword [rbx+rdx*8], 0
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_jmp:
+        ; 回边热计数：jmp 往「不比自己大的格号」跳 = 循环回边。
+        ; 启动时整表编译失败的程序（静态区里有 emit/patch）会落到解释器，
+        ; 那些程序的热循环同样在这里被认出来，只编译循环本身。
+        mov     rax, [rdi+C_NEXT]
+        cmp     rax, r15
+        ja      .plain                  ; 前向跳转，不是回边
+        cmp     qword [g_hot_off], 0
+        jne     .plain
+        mov     rdx, [rbp+TC_JHOT]
+        inc     rdx
+        mov     [rbp+TC_JHOT], rdx
+        cmp     rdx, JIT_HOT
+        jb      .plain
+        mov     qword [rbp+TC_JHOT], 0
+        mov     [g_hot_start], rax
+        lea     rdx, [r15+1]
+        mov     [g_hot_end], rdx
+        inc     r14
+        mov     r15, rax
+        mov     qword [rsp], 5
+        jmp     vw_out
+.plain: inc     r14
+        jmp     v_dispatch
+h_jz:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rax*8]
+        cmp     rcx, [rbx+rdx*8]
+        jne     .no
+        mov     rax, [rdi+C_TTRUE]
+        inc     r14
+        jmp     v_dispatch
+.no:    mov     rax, [rdi+C_TFALSE]
+        inc     r14
+        jmp     v_dispatch
+h_jnz:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rax*8]
+        cmp     rcx, [rbx+rdx*8]
+        je      .no
+        mov     rax, [rdi+C_TTRUE]
+        inc     r14
+        jmp     v_dispatch
+.no:    mov     rax, [rdi+C_TFALSE]
+        inc     r14
+        jmp     v_dispatch
+h_out:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rbx+rax*8]
+        mov     rcx, [rbx+S_OUT*8]
+        mov     [rcx], rdx
+        add     rcx, 8
+        mov     [rbx+S_OUT*8], rcx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_inc:
+        mov     rax, [rdi+C_A]
+        inc     qword [rbx+rax*8]
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_dec:
+        mov     rax, [rdi+C_A]
+        dec     qword [rbx+rax*8]
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 无符号 < 的比较跳转：真/假两个目标格号
+;
+; 三个结构差异用例（diff1 / search / gen14）的热循环回边全是这一条
+; `lt ... -> 块首`，所以热循环检测必须放在这里，而不是 jmp 上。
+h_lt:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rax*8]
+        cmp     rcx, [rbx+rdx*8]
+        jae     .no
+        mov     rax, [rdi+C_TTRUE]
+        ; 回边判定：真分支跳回不比自己大的格号。
+        cmp     rax, r15
+        ja      .taken
+        cmp     qword [g_hot_off], 0
+        jne     .taken
+        mov     rdx, [rbp+TC_JHOT]
+        inc     rdx
+        mov     [rbp+TC_JHOT], rdx
+        cmp     rdx, JIT_HOT
+        jae     .hot
+.taken: inc     r14
+        jmp     v_dispatch
+.no:    mov     rax, [rdi+C_TFALSE]
+        inc     r14
+        jmp     v_dispatch
+.hot:   ; 够热：把回边目标（= 循环头）交给调用方去编译 [头, 回边格+1)
+        ; 直接写全局：调用方在主循环退出后读它们，不经过每线程上下文
+        ; （上下文里那几个字段会被 vw_out 之后的路径改写，不可靠）。
+        mov     qword [rbp+TC_JHOT], 0
+        mov     [g_hot_start], rax
+        lea     rdx, [r15+1]
+        mov     [g_hot_end], rdx
+        inc     r14
+        mov     r15, rax
+        mov     qword [rsp], 5
+        jmp     vw_out
+
+; 寄存器间接读写：A 的值当地址，走程序自己的内存 (TC_MEM)
+h_stw:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rax*8]        ; 地址
+        and     rcx, [rbp+TC_MEMM]      ; 环形，永不越界
+        mov     rdx, [rbx+rdx*8]        ; 值
+        mov     r8, [rbp+TC_MEM]
+        mov     [r8+rcx*8], rdx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+h_ldw:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]        ; 地址
+        and     rcx, [rbp+TC_MEMM]
+        mov     r8, [rbp+TC_MEM]
+        mov     r8, [r8+rcx*8]
+        mov     [rbx+rax*8], r8
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; 立即数写进内存：A 的值当地址，B 是立即数
+h_ldiw:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rbx+rax*8]
+        and     rcx, [rbp+TC_MEMM]
+        mov     rdx, [rdi+C_B]
+        mov     r8, [rbp+TC_MEM]
+        mov     [r8+rcx*8], rdx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+h_cmp:
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; 绝对地址直接寻址：变量名在编译期就是一个常数地址，不需要先用 ldi 装进寄存器。
+; A = 目标寄存器, B = 地址常数
+h_lda:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        and     rcx, [rbp+TC_MEMM]
+        mov     r8, [rbp+TC_MEM]
+        mov     r8, [r8+rcx*8]
+        mov     [rbx+rax*8], r8
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+h_sta:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        and     rcx, [rbp+TC_MEMM]
+        mov     r8, [rbp+TC_MEM]
+        mov     r9, [rbx+rax*8]
+        mov     [r8+rcx*8], r9
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; 基址立即数 + 寄存器下标：A=目标寄存器, B=(基址<<32)|下标寄存器号
+; 数组访问一格完成，不用先 ldi 基址再 add 再 ldw
+h_ldax:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, rdx
+        shr     rcx, 32                 ; 基址
+        and     edx, 0FFFFh             ; 下标寄存器号
+        mov     r8, [rbx+rdx*8]         ; 下标值
+        add     rcx, r8                 ; 基址 + 下标
+        and     rcx, [rbp+TC_MEMM]
+        mov     r9, [rbp+TC_MEM]
+        mov     r9, [r9+rcx*8]
+        mov     [rbx+rax*8], r9
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; 同样寻址方式的写：A=值寄存器, B=(基址<<32)|下标寄存器号
+h_stax:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, rdx
+        shr     rcx, 32
+        and     edx, 0FFFFh
+        mov     r8, [rbx+rdx*8]
+        add     rcx, r8
+        and     rcx, [rbp+TC_MEMM]
+        mov     r9, [rbp+TC_MEM]
+        mov     rax, [rbx+rax*8]
+        mov     [r9+rcx*8], rax
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_ldin:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]
+        and     rcx, [rbx+S_IMASK*8]    ; wrap: never read outside the input table
+        mov     rdx, [rbx+S_IN*8]
+        mov     rdx, [rdx+rcx*8]
+        mov     [rbx+rax*8], rdx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; multiple-fallback: Version+1 only, history appended in order
+h_save:
+        inc     qword [rdi+C_VER]
+        mov     rdx, [rbp+TC_HISTN]     ; per-thread history cursor: no shared write
+        cmp     rdx, MAX_HIST           ; buffer holds exactly MAX_HIST entries
+        jae     .full
+        mov     rcx, [rbp+TC_HISTP]
+        mov     r8, rdx
+        shl     r8, 4
+        add     r8, rcx
+        mov     [r8], r15
+        mov     rax, [rdi+C_VER]
+        mov     [r8+8], rax
+        inc     qword [rbp+TC_HISTN]
+.full:  lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+h_halt:
+        mov     [rbx+S_HALTAT*8], r15
+        mov     qword [rbx+S_HALT*8], 1
+        inc     r14                     ; halt 本身计 1 步
+        jmp     vw_halted
+
+;---------------------------------------------------------------------
+;  程序即数据：运行期改写自己的格子表
+;
+;  这三条不是"给别的语言做解释器"，而是让一格程序能长出新的格子。
+;  生成区从「进入 v_walk 时的格数」开始往上叠，一格 64 字节，
+;  新格的 C_NEXT 自动连成顺序链，所以生成完直接 jmpi 过去就能跑。
+;
+;  边界：这里只挡住「越界」和「非法操作码」。编译期的语义验证遍
+;  只在运行前跑一次，管不到运行期长出来的格子——这是这个模型的
+;  固有代价，换来的是程序可以在跑的时候改自己。
+;---------------------------------------------------------------------
+; emit：A=槽(操作码) B=槽(A 操作数) TTRUE=槽(B 操作数) TFALSE=槽(收新格号)
+;     C_AUX = 第三个操作数槽号 + 1（0 表示没给）
+h_emit:
+        mov     rax, [rdi+C_A]
+        mov     rax, [rbx+rax*8]        ; 操作码
+        cmp     rax, OP_COUNT
+        jae     .skip
+        mov     rdx, [rbp+TC_GENN]
+        cmp     rdx, GEN_MAX
+        jae     .skip
+        mov     rcx, [rbp+TC_GENB]
+        add     rcx, rdx                ; 新格号
+        cmp     rcx, MAX_CELLS
+        jae     .skip
+        mov     r8, rcx
+        shl     r8, 6
+        add     r8, r12                 ; 新格指针
+        mov     [r8+C_OP], rax
+        mov     rax, [rdi+C_B]
+        mov     rax, [rbx+rax*8]
+        mov     [r8+C_A], rax
+        mov     rax, [rdi+C_TTRUE]
+        mov     rax, [rbx+rax*8]
+        mov     [r8+C_B], rax
+        ; 新格默认连到「下一格」：追加出来的格子是一条密排的直线块，
+        ; 和编译器自己发表的格子表是同一种形状。块尾要接到哪，
+        ; 由程序自己 patch（第 4 个参数可以一次给足，存在 C_VER 里，槽号+1）。
+        lea     rax, [rcx+1]
+        mov     [r8+C_NEXT], rax
+        mov     qword [r8+C_VER], 0
+        mov     r9, [rdi+C_VER]
+        test    r9, r9
+        jz      .nonx
+        dec     r9
+        mov     r9, [rbx+r9*8]
+        mov     [r8+C_NEXT], r9
+.nonx:
+        mov     qword [r8+C_TTRUE], 0
+        mov     qword [r8+C_TFALSE], 0
+        mov     qword [r8+C_AUX], 0
+        ; 可选第三个操作数 -> C_TTRUE
+        mov     r9, [rdi+C_AUX]
+        test    r9, r9
+        jz      .noc
+        dec     r9
+        mov     r9, [rbx+r9*8]
+        mov     [r8+C_TTRUE], r9
+.noc:   inc     qword [rbp+TC_GENN]
+        ; 边界寄存器 r10 是「本核可达的格数」。新格要立刻可达，
+        ; 但 r10 只能变大不能变小（生成区本来就在静态表之外）。
+        lea     r9, [rcx+1]
+        cmp     r10, r9
+        jae     .growok
+        mov     r10, r9
+        mov     [rbp+TC_NCELLS], r10
+.growok:
+        inc     qword [g_cell_edits]
+        mov     rax, [rdi+C_TFALSE]     ; 把新格号交回程序
+        mov     [rbx+rax*8], rcx
+.skip:  lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; patch：A=槽(格号) B=槽(字段 0..7) TTRUE=槽(新值)
+; 字段号就是格内的 qword 下标：0=op 1=A 2=B 3=next 4=ver 5=true 6=false 7=aux
+h_patch:
+        mov     rax, [rdi+C_A]
+        mov     rax, [rbx+rax*8]        ; 格号
+        cmp     rax, r10
+        jae     .skip
+        mov     rdx, [rdi+C_B]
+        mov     rdx, [rbx+rdx*8]        ; 字段号
+        cmp     rdx, 8
+        jae     .skip
+        shl     rdx, 3
+        shl     rax, 6
+        add     rax, r12
+        mov     rcx, [rdi+C_TTRUE]
+        mov     rcx, [rbx+rcx*8]
+        mov     [rax+rdx], rcx
+        inc     qword [g_cell_edits]
+.skip:  lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; jmpi：跳到 A 槽里放着的格号。跳的是表上的位置，不是内存地址。
+;
+; 这也是「跳进运行期生成区」的唯一入口，所以热循环检测放在这里：
+; 同一个目标被连续跳进来 JIT_HOT 次，说明那块生成出来的代码值得编译成
+; 原生代码。这里只记数、只置标志，不编译——编译要重写代码页，必须等到
+; 主循环退出来之后才能动手（见 vwalk 的返回原因 5）。
+h_jmpi:
+        ; jmpi 不做特化触发。「连续两次跳到同一格」并不能界定一段可编译的
+        ; 连续区间：它跨生成块与静态表，编译出来只会每轮退场一次。
+        ; 这类程序的回边由静态表里的 jmp/lt 认出来（那是连续的），
+        ; 编好的那段遇到 jmpi 时按出口退场，交给解释器跑生成块。
+        mov     rax, [rdi+C_A]
+        mov     rax, [rbx+rax*8]        ; 目标格号
+        inc     r14
+        jmp     v_dispatch
+
+;=====================================================================
+;  v_walk - the main loop
+;
+;   in : rcx = start cell number
+;        rdx = step budget (0 = unlimited)
+;        r8  = context
+;   out: rax = stop reason (0 budget / 1 halt / 2 out of grid / 3 bad op)
+;        rdx = steps executed
+;        rcx = stop cell
+;=====================================================================
+v_walk:
+        push    rbx
+        push    rbp
+        push    rsi
+        push    rdi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        push    r10
+        push    r11
+        sub     rsp, 0x28
+
+        ; rcx=start cell, rdx=budget(0=inf), r8=ctx
+        mov     r15, rcx
+        ; 预算 0 表示无限：归一化成 -1，热路径就只需一条 cmp/jae，
+        ; 不必每格先 test 一次预算是否为 0。
+        mov     r13, rdx
+        test    r13, r13
+        jnz     .budget_set
+        mov     r13, -1
+.budget_set:
+        mov     rbp, r8                 ; handlers read their history via rbp
+        mov     rbx, [r8+TC_SLOTS]
+        mov     r12, [r8+TC_CELLS]
+        mov     rax, [r8+TC_OUT]
+        mov     [rbx+S_OUT*8], rax
+        mov     rax, [r8+TC_IN]
+        mov     [rbx+S_IN*8], rax
+        mov     rax, [rbp+TC_MASK]
+        test    rax, rax
+        jnz     .maskok
+        mov     rax, [g_state+G_ILEN]
+        dec     rax
+.maskok:
+        mov     [rbx+S_IMASK*8], rax    ; input index mask (ring buffer)
+        mov     rax, [rbp+TC_MEM]
+        test    rax, rax
+        jnz     .memok
+        mov     rax, [g_scratch]
+        mov     [rbp+TC_MEM], rax
+        mov     rax, SCRATCH_W
+        dec     rax
+        mov     [rbp+TC_MEMM], rax
+.memok:
+        lea     r11, [op_table]         ; 常驻：每格省一次 lea
+        mov     r10, [rbp+TC_NCELLS]    ; this core's own grid size
+        test    r10, r10
+        jnz     .ncok
+        mov     r10, [g_state+G_NCELLS]
+        mov     [rbp+TC_NCELLS], r10
+.ncok:
+        xor     r14, r14
+        mov     [rbx+S_HALTAT*8], r15
+        mov     qword [rbx+S_HALT*8], 0
+        mov     [rsp+0x20], r8          ; keep ctx
+        mov     qword [rsp], 0          ; stop reason
+        mov     rax, [rbp+TC_HISTP]
+        test    rax, rax
+        jnz     .histok
+        mov     rax, [g_hist]
+        mov     [rbp+TC_HISTP], rax
+.histok:
+        ; 首次进入：rax 必须是起始格号（分派点第一件事就是 mov r15, rax）
+        mov     rax, r15
+        jmp     v_dispatch
+
+;---------------------------------------------------------------------
+;  尾调用链分派点
+;
+;  处理器结尾不再 ret，而是 jmp 回这里。rax 已经是下一格格号，
+;  所以状态迁移（mov r15,rax / inc r14）只发生在分派点，
+;  处理器自己的 ret 和主循环里的两条 mov 一并省掉。
+;
+;  预算与边界必须每格查，不能只在回边查。停机不用查：见下面注释。
+;---------------------------------------------------------------------
+v_dispatch:
+        mov     r15, rax
+        ; 停机不需要在这里查：S_HALT 唯一的置位点是 h_halt，而它直接
+        ; 跳去 vw_halted，从不回到分派点；JIT 的 halt 同理走自己的回声。
+        ; 所以「分派点看到 halt 标志」这条路径根本不存在，查它是白读一次内存。
+        ;
+        ; 预算与边界必须每格查，不能只在回边查。
+        cmp     r14, r13                ; 无限步时 r13 = -1，永不成立
+        jae     vw_budget
+        cmp     r15, r10
+        jae     vw_oob
+        mov     rax, r15
+        shl     rax, 6
+        lea     rdi, [r12+rax]
+        prefetcht0 [rdi+64]
+        mov     rax, [rdi+C_OP]
+        cmp     rax, OP_COUNT
+        jae     vw_badop
+        ; 最热的两个格子在分派点原地执行，省掉一次间接跳转。
+        ; addi 和 lt 在多数程序里合计占半数以上，而处理器入口的间接
+        ; 跳转是 Vylog 相对「C 的跳转表」唯一的劣势——C 的 switch 每格
+        ; 也要跳一次，但它的表项少、目标集中。内联这两条等于把最热的
+        ; 目标从内存取址变成静态比较，分支预测器可以学到。
+        cmp     rax, OP_ADDI
+        je      .inl_addi
+        cmp     rax, OP_LT
+        je      .inl_lt
+        ; op==0（nop）不能直接放行：生成区里还没写过的格子是全零，走到
+        ; 那里说明造出来的块没接出口，顺着零格会滑回 0 号格无限绕圈。
+        ; 这个区分挪进 h_nop 了——它是唯一关心这件事的处理器，放在热
+        ; 路径上等于让每格都替它付一次 test/jz。
+        jmp     qword [r11+rax*8]
+
+.inl_addi:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        add     [rbx+rax*8], rcx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+.inl_lt:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        mov     rdx, [rbx+rax*8]
+        cmp     rdx, [rbx+rcx*8]
+        jae     .inl_lt_f
+        mov     rax, [rdi+C_TTRUE]
+        ; 回边热计数（内联路径同样要数，否则热循环永远发现不了）
+        cmp     rax, r15
+        ja      .inl_lt_go
+        cmp     qword [g_hot_off], 0
+        jne     .inl_lt_go
+        mov     rdx, [rbp+TC_JHOT]
+        inc     rdx
+        mov     [rbp+TC_JHOT], rdx
+        cmp     rdx, JIT_HOT
+        jae     .inl_lt_hot
+.inl_lt_go:
+        inc     r14
+        jmp     v_dispatch
+.inl_lt_hot:
+        mov     qword [rbp+TC_JHOT], 0
+        mov     [g_hot_start], rax
+        lea     rdx, [r15+1]
+        mov     [g_hot_end], rdx
+        inc     r14
+        mov     r15, rax
+        mov     qword [rsp], 5
+        jmp     vw_out
+.inl_lt_f:
+        mov     rax, [rdi+C_TFALSE]
+        inc     r14
+        jmp     v_dispatch
+
+vw_budget:
+        mov     qword [rsp], 0
+        jmp     vw_out
+vw_halted:
+        mov     qword [rsp], 1
+        jmp     vw_out
+vw_oob:
+        mov     qword [rsp], 2
+        jmp     vw_out
+vw_badop:
+        mov     qword [rsp], 3
+        jmp     vw_out
+vw_stray:
+        mov     qword [rsp], 4
+        jmp     vw_out
+vw_out:
+        mov     r8, [rsp+0x20]
+        test    r8, r8
+        jz      vw_skipctx
+        mov     [r8+TC_CUR], r15
+        mov     [r8+TC_STEPS], r14
+        mov     rax, [rbx+S_OUT*8]
+        mov     [r8+TC_OUTN], rax
+        mov     rax, [rbx+S_HALTAT*8]
+        mov     [r8+TC_HALT], rax
+vw_skipctx:
+        mov     rax, [rsp]
+        mov     rdx, r14
+        mov     rcx, r15
+        add     rsp, 0x28
+        pop     r11
+        pop     r10
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbp
+        pop     rbx
+        ret

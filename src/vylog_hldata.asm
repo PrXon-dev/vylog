@@ -1,0 +1,165 @@
+
+;=====================================================================
+;  高层前端的数据
+;
+;  全部在这里，和运行时数据分开。
+;  符号表/回填表/标签表都是定长数组：编译期线性扫描，运行时不留痕迹。
+;=====================================================================
+
+section '.data' data readable writeable
+
+g_hl_src        dq 0
+g_hl_n          dq 0            ; 已发出的格数
+g_hl_nsyms      dq 0
+g_hl_nfix       dq 0
+g_hl_nlabel     dq 0
+g_hl_word       dq 0            ; scratch 分配游标（字）
+g_hl_base       dq 0            ; 当前数组的起始字
+g_hl_tmp        dq 0            ; 临时寄存器池深度
+g_hl_depth      dq 0            ; 块嵌套深度
+g_hl_line       dq 1
+g_hl_errline    dq 1
+g_hl_errpos     dq 0
+g_hl_err        dq 0
+g_hl_ok         dq 0
+g_hl_lbt        dq 0
+g_hl_lbf        dq 0
+g_hl_ltop       dq 0
+g_hl_lsp        dq 0
+g_hl_tname      dq 0
+g_hl_tlen       dq 0
+g_hl_cl         dq 0
+g_hl_lreg       dq 0
+g_hl_rreg       dq 0
+g_hl_q0         dq 0
+g_hl_ns         dq 0
+g_hl_nreg       dq 0
+g_hl_ncellref   dq 0
+g_hl_cellref    dq 256 dup(?)
+g_hl_pendcell   dq -1
+g_hl_stop       dq 0
+g_hl_nnl        dq 0
+g_hl_nl         dq 256*3 dup(?)
+
+; ---- 扁平优化遍 ----
+g_opt_dead      dq MAX_CELLS/64 dup(?)   ; 死格位图
+g_opt_ndead     dq 0
+g_opt_oldn      dq 0                     ; 压实前的格数
+g_opt_mapbuf    dq MAX_CELLS dup(?)      ; old -> new 映射
+
+; ---- 语义验证遍 ----
+VF_OP           = 1
+VF_SLOT         = 2
+VF_ADDR         = 3
+VF_TGT          = 4
+VF_TAIL         = 5
+g_vf_badcell    dq -1
+g_vf_kind       dq 0
+g_vf_okflag     dq 0
+s_vf_head       db '  verify failed at cell ',0
+s_vf_kind       db '  kind=',0
+s_vf_op         db '  op=',0
+s_vf_a          db '  A=',0
+s_vf_b          db '  B=',0
+
+g_hl_syms       dq HL_MAXSYM*6 dup(?)
+g_hl_fix        dq HL_MAXFIX*3 dup(?)
+g_hl_ltgt       dq HL_MAXLABEL dup(?)
+g_hl_ls         dq HL_MAXDEPTH*5 dup(?)
+
+; 操作码名（转储用）
+s_k_stop  db '  stop reason',0
+op_names:
+        dq o_nop, o_ldi, o_mov, o_add, o_addi
+        dq o_sub, o_mul, o_jmp, o_jz, o_jnz
+        dq o_out, o_save, o_halt, o_inc, o_dec
+        dq o_ldin, o_cmp, o_lt, o_ldiw, o_stw
+        dq o_ldw, o_lda, o_sta, o_ldax
+        dq o_stax, o_div, o_madd, o_maddi
+        dq o_muli, o_mod, o_modi
+        dq o_emit, o_patch, o_jmpi
+
+o_nop   db 'nop',0
+o_ldi   db 'ldi',0
+o_mov   db 'mov',0
+o_add   db 'add',0
+o_addi  db 'addi',0
+o_sub   db 'sub',0
+o_mul   db 'mul',0
+o_jmp   db 'jmp',0
+o_jz    db 'jz',0
+o_jnz   db 'jnz',0
+o_out   db 'out',0
+o_save  db 'save',0
+o_halt  db 'halt',0
+o_inc   db 'inc',0
+o_dec   db 'dec',0
+o_ldin  db 'ldin',0
+o_cmp   db 'cmp',0
+o_lt    db 'lt',0
+o_ldiw  db 'ldiw',0
+o_stw   db 'stw',0
+o_ldw   db 'ldw',0
+o_lda   db 'lda',0
+o_sta   db 'sta',0
+o_ldax  db 'ldax',0
+o_stax  db 'stax',0
+o_div   db 'div',0
+o_madd  db 'madd',0
+o_maddi db 'maddi',0
+o_muli  db 'muli',0
+o_mod   db 'mod',0
+o_modi  db 'modi',0
+o_emit  db 'emit',0
+o_patch db 'patch',0
+o_jmpi  db 'jmpi',0
+
+; 编译错误信息
+hl_msgs:
+        dq e_none, e_cells, e_syms, e_mem, e_eq
+        dq e_lbrace, e_rbrace, e_rbrack, e_expr, e_cond
+        dq e_undef, e_notarr, e_notsca, e_jump, e_op
+        dq e_depth, e_dup, e_lbldup, e_lblcol
+
+e_none   db 'no error',0
+e_cells  db 'too many cells',0
+e_syms   db 'too many variables',0
+e_mem    db 'variable memory exhausted (scratch full)',0
+e_eq     db 39,'=',39,' expected',0
+e_lbrace db 39,'{',39,' expected',0
+e_rbrace db 39,'}',39,' or end of file expected',0
+e_rbrack db 39,']',39,' expected',0
+e_expr   db 'expression expected',0
+e_cond   db 'comparison expected: < > == !=',0
+e_undef  db 'undefined variable: ',0
+e_notarr db 'not an array (use [i] only on arrays)',0
+e_notsca db 'not a scalar (this name is an array)',0
+e_jump   db 'jump target undefined or out of grid',0
+e_op     db 'invalid statement',0
+e_depth  db 'nesting too deep',0
+e_dup    db 'variable already defined',0
+e_lbldup db 'label defined twice: @',0
+e_lblcol db 'label needs a colon: @name:',0
+
+s_hl_head   db 13,10,'compile error:',13,10,0
+s_hl_at     db '  line ',0
+s_hl_ind    db '  | ',0
+s_hl_sp     db ' ',0
+s_hl_caret  db '^',0
+
+s_h_hl      db 13,10,'[1] compile  (source -> grid)  [high-level syntax]',13,10,0
+s_k_hlsrc   db '  source bytes',0
+s_k_hln     db '  cells',0
+s_k_hllab   db '  labels',0
+s_k_hldump  db '  cell dump (cell | op | A | B | next | true | false)',13,10,0
+s_t_hljump  db '  all jump targets inside grid',0
+s_t_hllab   db '  no numeric jump (labels only)',0
+s_t_hlop    db '  all opcodes valid',0
+s_t_hlmem   db '  variables inside scratch',0
+s_t_hlregs  db '  r0..r15 all owned by program',0
+s_k_syms    db '  variables',0
+s_k_words   db '  scratch words used',0
+s_k_outs    db '  output:',0
+s_k_sps    db '  cells/s',0
+s_h_hlchk   db 13,10,'[2] compile-time defences',13,10,0
+
