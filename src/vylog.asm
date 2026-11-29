@@ -837,11 +837,23 @@ v_cmdline:
         cmp     al, 'o'
         jne     .nocomp
         mov     al, byte [rsi+3]
-        cmp     al, 'b'                ; -nobind：不绑核（对照）
-        je      .nobind
-        cmp     al, 'c'                ; -nocount：关掉 JIT 步数计账（A/B）
+        cmp     al, 'b'                ; -nob* : need 4th char
+        jne     .nx3
+        ; -nob  and -nobind share the first three letters after the dash.
+        ; Without looking at the 4th, "-nob" is eaten by the -nobind arm
+        ; and g_nobounds is never set (silent no-op).
+        mov     al, byte [rsi+4]
+        cmp     al, 'i'
+        je      .nobind                ; -nobind
+        cmp     al, 0
+        je      .nobounds              ; -nob
+        cmp     al, ' '
+        je      .nobounds              ; -nob <file>
+        jmp     .nocomp
+.nx3:
+        cmp     al, 'c'                ; -nocount: disable JIT step accounting (A/B)
         je      .nocnt
-        jmp     .nocomp                ; -nocomp：只快速编译
+        jmp     .nocomp                ; -nocomp: fast-compile only
 .l1:
         cmp     al, 'l'                ; -lowmem：输入/输出/历史按需提交
         je      .lowmem
@@ -861,6 +873,8 @@ v_cmdline:
         je      .bencharg
         cmp     al, 'o'                ; -ofs=N：JIT 代码基址固定偏移（布局 A/B）
         je      .padarg
+.nobounds: mov qword [g_nobounds], 1
+        
         jmp     .skiparg
 .lowmem: mov    qword [g_lowmem], 1
         jmp     .skiparg

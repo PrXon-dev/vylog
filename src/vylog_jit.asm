@@ -1056,6 +1056,8 @@ jx_ecx_imm:
 ; masks the step counter instead of the address -- that is exactly the
 ; "steps short by a multiple of 65536" bug, and it cost ~5%% as well.
 jx_maskrcx:
+        cmp     qword [g_nobounds], 0
+        jne     .nbmret
         ; and ecx, imm32   ->  81 E1 imm32
         ; 旧版是 and rcx, r12，为此常年占住 r12 存掩码。掩码是编译期常量
         ; （SCRATCH_W-1），低 16 位全 1、高位全 0，所以 32 位与运算的结果
@@ -1067,16 +1069,21 @@ jx_maskrcx:
         call    je_b
         mov     r8d, SCRATCH_W-1
         jmp     je_d
+.nbmret: ret
 
 ; and ecx, SCRATCH_W*8-1 —— u8 数组的字节视图掩码
 ; 同一块 scratch 按字节索引，所以掩码是 word 掩码的 8 倍。
 jx_bmaskrcx:
+        cmp     qword [g_nobounds], 0
+        jne     .nbret
         mov     r8d, 0x81
         call    je_b
         mov     r8d, 0xE1
         call    je_b
         mov     r8d, SCRATCH_W*8-1
         jmp    je_d
+.nbmret: ret
+.nbret: ret
 
 ; movzx eax, byte [r14+rcx]   （41 0F B6 04 0E）
 ; 零扩展到 rax：u8 语义是无符号字节，回写时用 mov [..], al 截断即可。
@@ -1142,6 +1149,110 @@ jx_bmemstore_i:
         call    je_b
         mov     r8d, ecx
         jmp    je_b
+; mov byte [r14 + rIdx + disp8/disp32], imm8
+;   r11 = 索引寄存器号, ecx = 基址字节偏移, [g_jit_aval] = 立即数
+;
+; 无掩码模式下的字节常量写。地址不必先算进 rcx：基址直接写进 SIB 的
+; disp 字段，于是「地址算术 + 存字节」两条并成一条。nsieve 内层筛环
+; 每元素一次，这一条就是整个内层循环的 1/7。
+jx_bmemstore_i_sib:
+        ; REX = 0x40 | (X<<1) | 1(B=r14)
+        mov     eax, r11d
+        shr     eax, 3
+        and     eax, 1
+        shl     eax, 1
+        or      eax, 0x41
+        mov     r8d, eax
+        call    je_b
+        mov     r8d, 0xC6               ; mov r/m8, imm8
+        call    je_b
+        mov     eax, ecx
+        movsxd  rdx, eax
+        cmp     rdx, rcx
+        jne     .sib32
+        cmp     eax, -128
+        jl      .sib32
+        cmp     eax, 127
+        jg      .sib32
+        mov     r8d, 0x44               ; mod=01 disp8
+        call    je_b
+        mov     r8d, r11d
+        and     r8d, 7
+        shl     r8d, 3
+        or      r8d, 0x06               ; base=r14
+        call    je_b
+        mov     r8d, ecx
+        call    je_b
+        mov     r8d, dword [g_jit_aval]
+        jmp     je_b
+.sib32: mov     r8d, 0x84               ; mod=10 disp32
+        call    je_b
+        mov     r8d, r11d
+        and     r8d, 7
+        shl     r8d, 3
+        or      r8d, 0x06
+        call    je_b
+        mov     r8d, ecx
+        call    je_d
+        mov     r8d, dword [g_jit_aval]
+        jmp     je_b
+
+; movzx rDst, byte [r14 + rIdx + disp8/disp32]
+;   r11 = 索引寄存器号, ecx = 基址字节偏移, r9 = 目标寄存器
+;
+; 读取侧的对称形态。旧路径是 lea 算地址 + movzx，两条；折进 SIB 后
+; 一条。目标寄存器落在 REX.R 位，基址 r14 走 REX.B，索引走 REX.X。
+jx_bmemload_sib:
+        mov     eax, r9d                ; REX.R = 目标
+        shr     eax, 3
+        and     eax, 1
+        shl     eax, 2
+        mov     edx, r11d               ; REX.X = 索引
+        shr     edx, 3
+        and     edx, 1
+        shl     edx, 1
+        or      eax, edx
+        or      eax, 0x49               ; REX.W | B(r14)
+        mov     r8d, eax
+        call    je_b
+        mov     r8d, 0x0F               ; 0F B6 = movzx r32, r/m8
+        call    je_b
+        mov     r8d, 0xB6
+        call    je_b
+        ; modrm: reg=目标, rm=100(SIB)
+        mov     eax, r9d
+        and     eax, 7
+        shl     eax, 3
+        or      eax, 0x04
+        mov     edx, ecx
+        movsxd  rdx, edx
+        cmp     rdx, rcx
+        jne     .r32
+        cmp     edx, -128
+        jl      .r32
+        cmp     edx, 127
+        jg      .r32
+        or      eax, 0x40               ; mod=01 disp8
+        mov     r8d, eax
+        call    je_b
+        mov     r8d, r11d               ; SIB: scale=1, index, base=r14
+        and     r8d, 7
+        shl     r8d, 3
+        or      r8d, 0x06
+        call    je_b
+        mov     r8d, ecx
+        jmp     je_b
+.r32:   or      eax, 0x80               ; mod=10 disp32
+        mov     r8d, eax
+        call    je_b
+        mov     r8d, r11d
+        and     r8d, 7
+        shl     r8d, 3
+        or      r8d, 0x06
+        call    je_b
+        mov     r8d, ecx
+        jmp     je_d
+
 ; mov rcx, <slot> + base   —— 数组下标取址
 ;   rcx = 槽号, [g_jit_sb] = 基址字节偏移
 ;
@@ -2502,6 +2613,10 @@ v_jit_compile:
 ; 编成字节偏移，再叠加。其余与 ldax 完全同构，只是末尾用
 ; movzx 取一个字节、掩码换成字节视图。
 .c_ldb:
+        ; -nob：下标与基址都折进寻址，一条 movzx 完成取字节。
+        cmp     qword [g_nobounds], 0
+        jne     .ldb_sib
+.ldb_masked:
         mov     rax, [r14+C_B]
         mov     rcx, rax
         shr     rcx, 32
@@ -2521,6 +2636,29 @@ v_jit_compile:
         call    je_b
         mov     r8d, dword [g_jit_sb]
         call    je_d
+        jmp     .ldb_mask
+.ldb_sib:
+        mov     rax, [r14+C_B]
+        mov     r11, rax
+        shr     r11, 32
+        shl     r11, 3                  ; 基址字节偏移
+        and     eax, 0FFFFh             ; 下标槽号
+        mov     rcx, rax
+        call    jx_opnd
+        test    rax, rax
+        jz      .ldb_masked             ; 下标不在池里
+        mov     [g_jit_sb], rdx         ; 索引寄存器（r11 会被 jx_opnd 破坏）
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .ldb_masked             ; 目标不在池里
+        mov     r9, rdx                 ; 目标寄存器
+        mov     r11, [g_jit_sb]         ; 恢复索引
+        mov     rcx, [r14+C_B]
+        shr     rcx, 32
+        shl     rcx, 3
+        call    jx_bmemload_sib
+        jmp     .plain
 .ldb_mask:
         call    jx_bmaskrcx
         call    jx_bmemload
@@ -2579,6 +2717,32 @@ v_jit_compile:
         call    jx_bmemstore
         jmp     .plain
 .stb_const:
+        ; -nob：不做环形掩码，地址可以整段编进指令，于是「基址进 SIB
+        ; 位移 + 存立即数」合成一条，省掉内层那条 lea。下标在寄存器里
+        ; 是唯一前提（下标是常量时另有 ldbi/stbi 走常量路径）。
+        ;
+        ; 这里不能顺带把掩码也省掉：掩码要把地址算进一个寄存器才能
+        ; 做 and，与 SIB 折叠互斥。两者只能取一个，所以 SIB 折叠留在
+        ; -nob 里，默认路径继续保证回绕语义。
+        cmp     qword [g_nobounds], 0
+        je      .stb_c_masked
+        mov     [g_jit_aval], rdx
+        mov     rax, [r14+C_B]
+        mov     r11, rax
+        shr     r11, 32                 ; 基址字节偏移
+        shl     r11, 3
+        and     eax, 0FFFFh             ; 下标槽号
+        mov     rcx, rax
+        call    jx_opnd
+        test    rax, rax
+        jz      .stb_c_masked           ; 下标不在寄存器池：退回通用路径
+        mov     r11, rdx                ; 索引寄存器
+        mov     rcx, [r14+C_B]
+        shr     rcx, 32
+        shl     rcx, 3                  ; 基址字节偏移（ecx）
+        call    jx_bmemstore_i_sib
+        jmp     .plain
+.stb_c_masked:
         mov     [g_jit_aval], rdx
         mov     rax, [r14+C_B]
         mov     rcx, rax
