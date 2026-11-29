@@ -82,6 +82,7 @@ g_jit_aval      dq 0
 g_jit_bis       dq 0
 g_jit_bval      dq 0
 g_jit_fuse_next dq 0
+g_jit_utmp      dq 0
 g_jit_sa        dq 0
 g_jit_sb        dq 0
 g_jit_stax_v    dq 0   ; stax 的源值寄存器（算地址前先存下）
@@ -1608,6 +1609,75 @@ v_jit_compile:
         movsxd  rax, edx
         cmp     rax, rdx
         jne     .why4
+        ; ---- 相邻 addi 合并：addi A,k1 / addi A,k2 -> addi A,k1+k2 ----
+        ; 格间合并的最简单形态。判据全在编译期：
+        ;   - 下一格严格紧接（C_NEXT == 本格+1）
+        ;   - 下一格不是跳转落点（否则从别处进来会少算一次）
+        ;   - 下一格是 addi，且 A 槽相同
+        ;   - 两常数之和放得进 imm32
+        ; 被吞掉的那格仍然记步（jx_bump），可回放粒度不变。
+        cmp     qword [g_jit_fuse_next], -1
+        jne     .addi_nf
+        lea     rax, [r13+1]
+        cmp     rax, [g_jit_end]
+        jae     .addi_nf
+        cmp     [r14+C_NEXT], rax
+        jne     .addi_nf
+        cmp     rax, JIT_MAXLOOP
+        jae     .addi_nf
+        cmp     qword [g_jit_target+rax*8], 0
+        jne     .addi_nf
+        mov     rdx, rax
+        shl     rdx, 6
+        add     rdx, [g_state+G_CELLS]
+        cmp     qword [rdx+C_OP], OP_ADDI
+        jne     .addi_nf
+        mov     rcx, [rdx+C_A]
+        cmp     rcx, [r14+C_A]
+        jne     .addi_nf
+        lea     rax, [r13+2]
+        cmp     [rdx+C_NEXT], rax
+        jne     .addi_nf
+        mov     rcx, [r14+C_B]
+        mov     rax, [rdx+C_B]
+        add     rcx, rax
+        movsxd  rax, ecx
+        cmp     rax, rcx
+        jne     .addi_nf                ; 和超出 imm32
+        mov     [g_jit_utmp], rcx       ; 合并后的常数
+        ; 发一条 addi A,k1+k2
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .addi_mem_fused
+        mov     r9, rdx
+        mov     ecx, dword [g_jit_utmp]
+        call    jx_addimm
+        lea     rax, [r13+1]
+        mov     [g_jit_fuse_next], rax
+        jmp     .plain
+.addi_mem_fused:
+        ; 槽在内存：两次读改写合成一次，仍然值得
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jnz     .addi_nf                ; 其实在寄存器，走上面的路
+        mov     [g_jit_aval], rdx
+        xor     r9, r9
+        mov     ecx, dword [g_jit_aval]
+        mov     r10b, 0x8B
+        call    jx_rm
+        xor     r9, r9
+        mov     ecx, dword [g_jit_utmp]
+        call    jx_addimm
+        xor     r9, r9
+        mov     ecx, dword [g_jit_aval]
+        mov     r10b, 0x89
+        call    jx_rm
+        lea     rax, [r13+1]
+        mov     [g_jit_fuse_next], rax
+        jmp     .plain
+.addi_nf:
         mov     rcx, [r14+C_A]
         call    jx_opnd
         test    rax, rax
