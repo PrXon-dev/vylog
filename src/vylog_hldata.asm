@@ -29,6 +29,12 @@ g_hl_lcnt       dq 0
 g_hl_copch      dq 0            ; 复合赋值的运算符字符 (+ - * / %)
 g_hl_sop        dq 0            ; 小元素数组：寄存器下标版的 opcode（ldb / bt）
 g_hl_sop2       dq 0            ; 小元素数组：常量下标版的 opcode（ldbi / bti）
+g_hl_sto        dq 0            ; 写路径的 opcode。必须是独立变量：求右值会走读路径，
+                                ; 读路径会重写 g_hl_sop，两者共用一个槽就会把
+                                ; `h[p] = h[p] + 1` 编成再读一次而不是写。
+g_hl_sto2       dq 0            ; 写路径的常量下标版 opcode
+g_hl_stx        dq 0            ; 写路径的下标槽号。同理：r15 会被读路径改成 load 的
+                                ; opcode，不能跨 hl_expr 当寄存器用。
 g_hl_clbt      dq 0            ; 当前这一格比较的真落点
 g_hl_clbf      dq 0            ; 当前这一格比较的假落点
 g_hl_cop        dq 0            ; 条件格的 opcode

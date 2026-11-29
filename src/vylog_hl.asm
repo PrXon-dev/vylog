@@ -2453,14 +2453,18 @@ hl_stmt:
 ;--------------- u8 数组元素写 ----------------
 ; 形式与 64 位数组完全同构，只是 opcode 换成 stb / stbi。
 ; 下标是常驻寄存器时一格 stb 完成；常量下标走 stbi。
-.asgu8: mov     r15d, OP_STB           ; 寄存器下标写
+.asgu8: mov     r10d, OP_LDB           ; 读版的 opcode：复合赋值先读再写
+        mov     r11d, OP_LDBI
+        mov     r15d, OP_STB           ; 寄存器下标写
         mov     r13d, OP_STBI          ; 常量下标写
         cmp     qword [rbx+HL_KIND], KIND_U8
         je      .asgu8k
         mov     r15d, OP_BTS
         mov     r13d, OP_BTSI
-.asgu8k: mov    [g_hl_sop], r15
-        mov     [g_hl_sop2], r13
+.asgu8k: mov    [g_hl_sto], r15
+        mov     [g_hl_sto2], r13
+        mov     [g_hl_sop], r10
+        mov     [g_hl_sop2], r11
         inc     rsi
         call    hl_ws
         mov     r14, rsi
@@ -2468,6 +2472,7 @@ hl_stmt:
         cmp     rax, 16
         jae     .asgu8c
         mov     r15, rax
+        mov     [g_hl_stx], rax        
         call    hl_ws
         cmp     byte [rsi], ']'
         jne     .asgu8r
@@ -2494,8 +2499,8 @@ hl_stmt:
         mov     r12, rax
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
-        or      rax, r15
-        mov     rcx, [g_hl_sop]
+        or      rax, [g_hl_stx]
+        mov     rcx, [g_hl_sop]        ; 读版
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -2505,8 +2510,8 @@ hl_stmt:
         jne     .out
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
-        or      rax, r15
-        mov     rcx, [g_hl_sop]
+        or      rax, [g_hl_stx]
+        mov     rcx, [g_hl_sto]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -2525,8 +2530,8 @@ hl_stmt:
         jne     .out
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
-        or      rax, r15
-        mov     rcx, [g_hl_sop]
+        or      rax, [g_hl_stx]
+        mov     rcx, [g_hl_sto]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -2542,6 +2547,7 @@ hl_stmt:
         call    hl_expr
         cmp     qword [g_hl_err], 0
         jne     .out
+        mov     [g_hl_stx], r15           
         call    hl_ws
         cmp     byte [rsi], ']'
         jne     .badbrack
@@ -2559,8 +2565,8 @@ hl_stmt:
         jne     .out
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
-        or      rax, r15
-        mov     rcx, [g_hl_sop]
+        or      rax, [g_hl_stx]
+        mov     rcx, [g_hl_sto]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
