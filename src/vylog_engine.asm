@@ -398,7 +398,7 @@ h_ldb:
         and     edx, 0FFFFh
         mov     r8, [rbx+rdx*8]         ; 下标值
         add     rcx, r8
-        and     rcx, [rbp+TC_MEMM]
+        and     rcx, [rbp+TC_BMEMM]
         mov     r9, [rbp+TC_MEM]
         movzx   edx, byte [r9+rcx]      ; 零扩展：u8 语义是无符号字节
         mov     [rbx+rax*8], rdx
@@ -416,7 +416,7 @@ h_stb:
         and     edx, 0FFFFh
         mov     r8, [rbx+rdx*8]
         add     rcx, r8
-        and     rcx, [rbp+TC_MEMM]
+        and     rcx, [rbp+TC_BMEMM]
         mov     r9, [rbp+TC_MEM]
         mov     rax, [rbx+rax*8]
         mov     [r9+rcx], al
@@ -431,7 +431,7 @@ h_ldbi:
         mov     rcx, [rdi+C_B]
         shl     rcx, 3
         add     rcx, [rdi+C_TTRUE]
-        and     rcx, [rbp+TC_MEMM]
+        and     rcx, [rbp+TC_BMEMM]
         mov     r9, [rbp+TC_MEM]
         movzx   edx, byte [r9+rcx]
         mov     [rbx+rax*8], rdx
@@ -445,10 +445,212 @@ h_stbi:
         mov     rcx, [rdi+C_B]
         shl     rcx, 3
         add     rcx, [rdi+C_TTRUE]
-        and     rcx, [rbp+TC_MEMM]
+        and     rcx, [rbp+TC_BMEMM]
         mov     r9, [rbp+TC_MEM]
         mov     rax, [rbx+rax*8]
         mov     [r9+rcx], al
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+;---------------------------------------------------------------------
+;  位图（bit）：每元素 1 bit，是 u8 的 1/8 内存流量
+;
+;  byte 地址 = base*8 + (idx >> 3)，位号 = idx & 7。
+;
+;  为什么不用 bts / btr 内存形态：实测它们是微码指令。同一份 nsieve，
+;  C 里写 flags[j>>3] &= ~(1<<(j&7)) 是 0.75ms，写 btr 是 2.70ms —— 慢
+;  3.6 倍。位索引寻址在微码里被串行化，而「读字节 -> 移位 -> 写回」是
+;  三条独立指令，乱序核能吃掉延迟。所以这里全部走字节读改写。
+;  代价是丢了同字节其它位的原子性；但 Vylog 单线程走格子，同字节的
+;  其它位也是我们自己写的，不需要原子性。
+; ---------------------------------------------------------------------
+
+; 位图的掩码要放进 cl 做移位（shl 只认 cl），而 rcx 同时被地址占用，
+; 所以每个 handler 都「先算掩码进 r10，再重算一次地址」。
+; 重复那几条只是编译期的代码量，运行时地址那半段本来就要算。
+
+; bt A, (base<<32|idx) : A = bit
+h_bt:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, rdx
+        shr     rcx, 32
+        shl     rcx, 3
+        and     edx, 0FFFFh
+        mov     r8, [rbx+rdx*8]         ; 下标
+        mov     rdx, r8
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        and     r8d, 7
+        mov     r9, [rbp+TC_MEM]
+        movzx   edx, byte [r9+rcx]
+        mov     ecx, r8d
+        shr     edx, cl
+        and     edx, 1
+        mov     [rbx+rax*8], rdx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; bts A, (base<<32|idx) : bit = A&1
+h_bts:
+        mov     rax, [rdi+C_A]
+        mov     r8, [rbx+rax*8]         ; 源值先取出
+        mov     rdx, [rdi+C_B]
+        mov     rcx, rdx
+        shr     rcx, 32
+        shl     rcx, 3
+        and     edx, 0FFFFh
+        mov     r11, [rbx+rdx*8]        ; 下标
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        and     r11d, 7
+        mov     r10, 1
+        mov     edx, r11d
+        mov     ecx, edx
+        shl     r10, cl                 ; mask = 1 << bit
+        mov     rdx, [rdi+C_B]          ; 地址重算（rcx 被移位用掉）
+        mov     rcx, rdx
+        shr     rcx, 32
+        shl     rcx, 3
+        and     edx, 0FFFFh
+        mov     r11, [rbx+rdx*8]
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        mov     r9, [rbp+TC_MEM]
+        test    r8b, 1
+        jz      .bts_clr
+        or      [r9+rcx], r10b
+        jmp     .bts_done
+.bts_clr:
+        not     r10b
+        and     [r9+rcx], r10b
+.bts_done:
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; btr A, (base<<32|idx) : 无条件清位（不读 A）
+h_btr:
+        mov     rdx, [rdi+C_B]
+        mov     rcx, rdx
+        shr     rcx, 32
+        shl     rcx, 3
+        and     edx, 0FFFFh
+        mov     r11, [rbx+rdx*8]
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        and     r11d, 7
+        mov     r10, 1
+        mov     eax, r11d
+        mov     ecx, eax
+        shl     r10, cl
+        not     r10b
+        mov     rdx, [rdi+C_B]          ; 地址重算
+        mov     rcx, rdx
+        shr     rcx, 32
+        shl     rcx, 3
+        and     edx, 0FFFFh
+        mov     r11, [rbx+rdx*8]
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        mov     r9, [rbp+TC_MEM]
+        and     [r9+rcx], r10b
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; bti A, base, imm
+h_bti:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        shl     rcx, 3
+        mov     r8, [rdi+C_TTRUE]
+        mov     rdx, r8
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        and     r8d, 7
+        mov     r9, [rbp+TC_MEM]
+        movzx   edx, byte [r9+rcx]
+        mov     ecx, r8d
+        shr     edx, cl
+        and     edx, 1
+        mov     [rbx+rax*8], rdx
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; btsi A, base, imm
+h_btsi:
+        mov     rax, [rdi+C_A]
+        mov     r8, [rbx+rax*8]         ; 源值
+        mov     rcx, [rdi+C_B]
+        shl     rcx, 3
+        mov     r11, [rdi+C_TTRUE]
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        and     r11d, 7
+        mov     r10, 1
+        mov     eax, r11d
+        mov     ecx, eax
+        shl     r10, cl
+        mov     rcx, [rdi+C_B]          ; 地址重算
+        shl     rcx, 3
+        mov     r11, [rdi+C_TTRUE]
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        mov     r9, [rbp+TC_MEM]
+        test    r8b, 1
+        jz      .btsi_clr
+        or      [r9+rcx], r10b
+        jmp     .btsi_done
+.btsi_clr:
+        not     r10b
+        and     [r9+rcx], r10b
+.btsi_done:
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+; btri A, base, imm : 无条件清位
+h_btri:
+        mov     rcx, [rdi+C_B]
+        shl     rcx, 3
+        mov     r11, [rdi+C_TTRUE]
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        and     r11d, 7
+        mov     r10, 1
+        mov     eax, r11d
+        mov     ecx, eax
+        shl     r10, cl
+        not     r10b
+        mov     rcx, [rdi+C_B]          ; 地址重算
+        shl     rcx, 3
+        mov     r11, [rdi+C_TTRUE]
+        mov     rdx, r11
+        shr     rdx, 3
+        add     rcx, rdx
+        and     rcx, [rbp+TC_BMEMM]
+        mov     r9, [rbp+TC_MEM]
+        and     [r9+rcx], r10b
         lea     rax, [r15+1]
         inc     r14
         jmp     v_dispatch

@@ -45,6 +45,12 @@ op_table:
         dq      h_stb
         dq      h_ldbi
         dq      h_stbi
+        dq      h_bt
+        dq      h_bts
+        dq      h_btr
+        dq      h_bti
+        dq      h_btsi
+        dq      h_btri
 
 g_state         dq 128 dup(?)
 g_ctx           dq 0

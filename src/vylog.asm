@@ -106,7 +106,16 @@ OP_LDB      = 34            ; A=目标寄存器 B=(基址<<32)|下标寄存器 -
 OP_STB      = 35            ; A=值寄存器   B=(基址<<32)|下标寄存器 -> byte[base*8+idx] = A
 OP_LDBI     = 36            ; A=目标寄存器 B=基址  TTRUE=下标 -> A = byte[base*8+imm]
 OP_STBI     = 37            ; A=值寄存器   B=基址  TTRUE=下标 -> byte[base*8+imm] = A
-OP_COUNT    = 38
+; ---- 位图（bit）：每元素 1 bit，内存流量是 u8 的 1/8 ----
+; 地址 = base*8 + (下标 >> 3)，位号 = 下标 & 7。
+; 用 bt / bts / btr 一条指令完成「取位/置位/清位」，不破坏其它位。
+OP_BT       = 38            ; A=目标寄存器 B=(基址<<32)|下标寄存器 -> A = bit
+OP_BTS      = 39            ; A=值寄存器   B=(基址<<32)|下标寄存器 -> bit = A&1
+OP_BTR      = 40            ; 同上，bit = 0（清位）
+OP_BTI      = 41            ; A=目标寄存器 B=基址  TTRUE=下标 -> A = bit
+OP_BTSI     = 42            ; A=值寄存器   B=基址  TTRUE=下标 -> bit = A&1
+OP_BTRI     = 43            ; A=值寄存器   B=基址  TTRUE=下标 -> bit = 0
+OP_COUNT    = 44
 
 GEN_MAX     = 4096          ; 运行期最多能长出多少格（防止把表撑爆）
 JIT_HOT     = 1000          ; 同一 jmpi 目标跳进来多少次后尝试特化那段生成区

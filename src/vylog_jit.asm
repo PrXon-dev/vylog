@@ -86,6 +86,7 @@ g_jit_fuse_next dq 0
 g_jit_utmp      dq 0
 g_jit_sa        dq 0
 g_jit_sb        dq 0
+g_jit_bp        dq 0      ; 位图的位号（bt/bts/btr 第二操作数）
 g_jit_stax_v    dq 0   ; stax 的源值寄存器（算地址前先存下）
 ; 基本块内的常量传播状态：konst[s] = 1 表示槽 s 当前等于 kval[s]
 g_jit_konst     dq JIT_NSLOT dup(?)
@@ -1102,6 +1103,167 @@ jx_bmemstore:
         mov     r8d, 0x0E
         jmp    je_b
 
+;---------------------------------------------------------------------
+;  位图：bt / bts / btr [r14+rcx], rax
+;  r10b = 0xA3(bt) / 0xAB(bts) / 0xB3(btr)
+;  操作数 [r14+rcx] 走 SIB 形式：modrm=0x04, sib=0x0E；
+;  REX 必须 0x49（W|B，base=r14）。
+;---------------------------------------------------------------------
+;   r11d = modrmï¼ä½å·å¨ raxæ¶ 0x04ï¼å¨ rdx æ¶ 0x14ï¼
+jx_bitmem:
+        mov     r8d, 0x49
+        call    je_b
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, r10d
+        call    je_b
+        mov     r8d, r11d
+        call    je_b
+        mov     r8d, 0x0E
+        jmp     je_b
+
+; bt / bts / btr [r14+rcx], imm8
+;   r10d = modrm（0x24 /4 bt、0x2C /5 bts、0x34 /6 btr），r11d = 位号
+jx_bitmem_i:
+        mov     r8d, 0x49
+        call    je_b
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0xBA
+        call    je_b
+        mov     r8d, r10d
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
+        mov     r8d, r11d
+        jmp     je_b
+
+; CF -> rax 的干净 0/1（setc 只写低 8 位，高位还留着位号）
+jx_cf_to_rax:
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0x92
+        call    je_b
+        mov     r8d, 0xC0
+        call    je_b
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0xB6
+        call    je_b
+        mov     r8d, 0xC0
+        jmp     je_b
+
+; rcx = Ridxï¼[g_jit_sb] = åºå*8
+;   -> rcx = å­èåç§» = base*8 + (Ridx>>3)ï¼rax = ä½å· = Ridx&7
+;
+; é¡ºåºä¸è½é¢ ï¼åºåå¿é¡»å å¨>>3 ä¹åï¼ä¸å add ä¼ç¨ rax åä¸´æ¶ï¼
+; æä»¥ä½å·è¦å¨ add ä¹åæä» rdx åå raxã
+;---------------------------------------------------------------------
+;  位图地址：rcx = Ridx  ->  r12b = 掩码(1<<(idx&7))，rcx = 字节偏移
+;
+;  [g_jit_sb] = 基址*8。rdx 保留 Ridx，调用方还要用它取位号。
+;
+;  这段以前是「算一遍地址取掩码，再把整套地址连 jx_gslot 一起重算一遍」，
+;  等于每条位图访问多一次槽装载 + 一次完整地址运算。nsieve 里这是
+;  1.65ms 对 C 的 0.80ms 的主要差额。
+;---------------------------------------------------------------------
+jx_bitprep:
+        mov     r8d, 0x48               ; mov rdx, rcx   （留住 Ridx）
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xCA
+        call    je_b
+        mov     r8d, 0x49               ; mov r12, 1
+        call    je_b
+        mov     r8d, 0xC7
+        call    je_b
+        mov     r8d, 0xC4
+        call    je_b
+        mov     r8d, 1
+        call    je_d
+        mov     r8d, 0x48               ; mov rcx, rdx
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xD1
+        call    je_b
+        mov     r8d, 0x83               ; and ecx, 7
+        call    je_b
+        mov     r8d, 0xE1
+        call    je_b
+        mov     r8d, 7
+        call    je_b
+        mov     r8d, 0x49               ; shl r12, cl
+        call    je_b
+        mov     r8d, 0xD3
+        call    je_b
+        mov     r8d, 0xE4
+        call    je_b
+        mov     r8d, 0x48               ; mov rcx, rdx   （还原 Ridx）
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xD1
+        call    je_b
+        mov     r8d, 0x48               ; shr rcx, 3
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE9
+        call    je_b
+        mov     r8d, 3
+        call    je_b
+        cmp     qword [g_jit_sb], 0     ; 基址为 0 时不发那条白交的 add
+        je      .nob
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, dword [g_jit_sb]
+        call    je_d
+.nob:   jmp     jx_bmaskrcx
+
+jx_bitaddr:
+        mov     r8d, 0x48               ; mov rdx, rcx
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xCA
+        call    je_b
+        mov     r8d, 0x48               ; shr rcx, 3
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE9
+        call    je_b
+        mov     r8d, 3
+        call    je_b
+        cmp     qword [g_jit_sb], 0
+        je      .nb
+        mov     r8d, 0x48               ; add rcx, base*8
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, dword [g_jit_sb]
+        call    je_d
+.nb:    mov     r8d, 0x48               ; mov rax, rdx
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xD0
+        call    je_b
+        mov     r8d, 0x83               ; and eax, 7
+        call    je_b
+        mov     r8d, 0xE0
+        call    je_b
+        mov     r8d, 7
+        jmp     je_b
+
 ; mov rax, [r14+rcx*8]   （49 8B 04 CE）
 jx_memload:
         mov     r8d, 0x49
@@ -1396,6 +1558,18 @@ v_jit_compile:
         je      .c_ldbi
         cmp     rax, OP_STBI
         je      .c_stbi
+        cmp     rax, OP_BT
+        je      .c_bt
+        cmp     rax, OP_BTS
+        je      .c_bts
+        cmp     rax, OP_BTR
+        je      .c_btr
+        cmp     rax, OP_BTI
+        je      .c_bti
+        cmp     rax, OP_BTSI
+        je      .c_btsi
+        cmp     rax, OP_BTRI
+        je      .c_btri
         cmp     rax, OP_DIV
         je      .c_div
         cmp     rax, OP_MOD
@@ -2352,6 +2526,259 @@ v_jit_compile:
         call    je_b
 .stbi_go:
         call    jx_bmemstore
+        jmp     .plain
+
+;----------------- 位图：bt / bts / btr
+;
+; 地址形状与 u8 相同（base<<32|idx），但字节偏移是 idx>>3、位号是 idx&7。
+;
+; 两条硬约束：
+;  1) 不用 bts/btr 内存形态。实测它们是微码指令，nsieve 里比「读字节-
+;     移位-写回」慢 3.6 倍。
+;  2) 生成的机器码只能用 rax / rcx / rdx / r12 / xmm*。寄存器池是
+;     rbx rbp r8 r10 r11 r13 r15，碰其中任何一个都会毁掉钉住的槽。
+;     曾经把掩码放进 r13，正好盖掉内层循环索引 j（j = j + i 变成
+;     j = mask + i），nsieve 直接死循环。
+;
+; 源值暂存在 xmm0，因为 r12 留给掩码；地址与掩码一次算完（jx_bitprep）。
+
+; bt A, (base<<32|idx) : A = bit
+.c_bt:
+        mov     rax, [r14+C_B]
+        mov     rcx, rax
+        shr     rcx, 32
+        shl     rcx, 3
+        and     eax, 0FFFFh
+        mov     [g_jit_sb], rcx
+        mov     rcx, rax
+        mov     r9, 1
+        call    jx_gslot                ; rcx = Ridx
+        call    jx_bitprep              ; r12b = 掩码, rcx = 字节偏移, rdx = Ridx
+        call    jx_bmemload             ; movzx eax, byte [r14+rcx]
+        mov     r8d, 0x48               ; mov rcx, rdx
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xD1
+        call    je_b
+        mov     r8d, 0x83               ; and ecx, 7
+        call    je_b
+        mov     r8d, 0xE1
+        call    je_b
+        mov     r8d, 7
+        call    je_b
+        mov     r8d, 0xD3               ; shr eax, cl
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, 0x83               ; and eax, 1
+        call    je_b
+        mov     r8d, 0xE0
+        call    je_b
+        mov     r8d, 1
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
+; bts A, (base<<32|idx) : bit = A&1
+.c_bts:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; rax = 源值
+        call    jx_xmm_save             ; movq xmm0, rax
+        mov     rax, [r14+C_B]
+        mov     rcx, rax
+        shr     rcx, 32
+        shl     rcx, 3
+        and     eax, 0FFFFh
+        mov     [g_jit_sb], rcx
+        mov     rcx, rax
+        mov     r9, 1
+        call    jx_gslot                ; rcx = Ridx
+        call    jx_bitprep              ; r12b = 掩码, rcx = 字节偏移
+        call    jx_xmm_load             ; movq rax, xmm0（源值）
+        mov     r8d, 0xA8               ; test al, 1
+        call    je_b
+        mov     r8d, 1
+        call    je_b
+        mov     r8b, 0x84               ; jz -> 清位
+        call    jx_jcc_over
+        mov     r8d, 0x45               ; or byte [r14+rcx], r12b
+        call    je_b
+        mov     r8d, 0x08
+        call    je_b
+        mov     r8d, 0x24
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
+        call    jx_jmpf
+        call    jx_jcc_fix
+        mov     r8d, 0x41               ; not r12b
+        call    je_b
+        mov     r8d, 0xF6
+        call    je_b
+        mov     r8d, 0xD4
+        call    je_b
+        mov     r8d, 0x45               ; and byte [r14+rcx], r12b
+        call    je_b
+        mov     r8d, 0x20
+        call    je_b
+        mov     r8d, 0x24
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
+        call    jx_jmpf_fix
+        jmp     .plain
+
+; btr A, (base<<32|idx) : 无条件清位（不读 A）
+.c_btr:
+        mov     rax, [r14+C_B]
+        mov     rcx, rax
+        shr     rcx, 32
+        shl     rcx, 3
+        and     eax, 0FFFFh
+        mov     [g_jit_sb], rcx
+        mov     rcx, rax
+        mov     r9, 1
+        call    jx_gslot
+        call    jx_bitprep
+        mov     r8d, 0x41               ; not r12b
+        call    je_b
+        mov     r8d, 0xF6
+        call    je_b
+        mov     r8d, 0xD4
+        call    je_b
+        mov     r8d, 0x45               ; and byte [r14+rcx], r12b
+        call    je_b
+        mov     r8d, 0x20
+        call    je_b
+        mov     r8d, 0x24
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
+        jmp     .plain
+
+; bti A, base, imm : A = bit（下标是编译期常量）
+.c_bti:
+        mov     rcx, [r14+C_B]
+        shl     rcx, 3
+        mov     rax, [r14+C_TTRUE]
+        mov     r11, rax
+        shr     r11, 3
+        add     rcx, r11
+        and     rcx, SCRATCH_W*8-1
+        call    jx_ecx_imm
+        call    jx_bmemload             ; movzx eax, byte [r14+rcx]
+        mov     r11, [r14+C_TTRUE]
+        and     r11d, 7
+        mov     r8d, 0xC1               ; shr eax, imm8（位号是常量）
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, r11d
+        call    je_b
+        mov     r8d, 0x83               ; and eax, 1
+        call    je_b
+        mov     r8d, 0xE0
+        call    je_b
+        mov     r8d, 1
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
+; btsi A, base, imm : bit = A&1（常量位号 -> 掩码编译期算完）
+.c_btsi:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot
+        call    jx_xmm_save
+        mov     r11, [r14+C_TTRUE]
+        and     r11d, 7
+        mov     ecx, 1
+        mov     r8, r11
+        shl     rcx, cl
+        mov     r8d, 0x41               ; mov r12d, imm32
+        call    je_b
+        mov     r8d, 0xBC
+        call    je_b
+        mov     r8d, ecx
+        call    je_d
+        mov     rcx, [r14+C_B]
+        shl     rcx, 3
+        mov     r11, [r14+C_TTRUE]
+        mov     rax, r11
+        shr     rax, 3
+        add     rcx, rax
+        and     rcx, SCRATCH_W*8-1
+        call    jx_ecx_imm
+        call    jx_xmm_load
+        mov     r8d, 0xA8               ; test al, 1
+        call    je_b
+        mov     r8d, 1
+        call    je_b
+        mov     r8b, 0x84
+        call    jx_jcc_over
+        mov     r8d, 0x45               ; or byte [r14+rcx], r12b
+        call    je_b
+        mov     r8d, 0x08
+        call    je_b
+        mov     r8d, 0x24
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
+        call    jx_jmpf
+        call    jx_jcc_fix
+        mov     r8d, 0x41               ; not r12b
+        call    je_b
+        mov     r8d, 0xF6
+        call    je_b
+        mov     r8d, 0xD4
+        call    je_b
+        mov     r8d, 0x45               ; and byte [r14+rcx], r12b
+        call    je_b
+        mov     r8d, 0x20
+        call    je_b
+        mov     r8d, 0x24
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
+        call    jx_jmpf_fix
+        jmp     .plain
+
+; btri A, base, imm : 无条件清位
+.c_btri:
+        mov     r11, [r14+C_TTRUE]
+        and     r11d, 7
+        mov     ecx, 1
+        mov     r8, r11
+        shl     rcx, cl
+        not     ecx                     ; 掩码取反也是编译期常量
+        mov     r8d, 0x41               ; mov r12d, imm32
+        call    je_b
+        mov     r8d, 0xBC
+        call    je_b
+        mov     r8d, ecx
+        call    je_d
+        mov     rcx, [r14+C_B]
+        shl     rcx, 3
+        mov     r11, [r14+C_TTRUE]
+        mov     rax, r11
+        shr     rax, 3
+        add     rcx, rax
+        and     rcx, SCRATCH_W*8-1
+        call    jx_ecx_imm
+        mov     r8d, 0x45               ; and byte [r14+rcx], r12b
+        call    je_b
+        mov     r8d, 0x20
+        call    je_b
+        mov     r8d, 0x24
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
         jmp     .plain
 
 ;----------------- div A, B : A = A / B（除 0 得 0）
@@ -3441,6 +3868,11 @@ v_jit_dce:
         je      .iw_y
         cmp     rax, OP_LDBI
         je      .iw_y
+        ; 位图：bt / bti 写 A 位（A 收结果），bts / btsi / btr / btri 不写 A。
+        cmp     rax, OP_BT
+        je      .iw_y
+        cmp     rax, OP_BTI
+        je      .iw_y
         xor     eax, eax
         ret
 .iw_y:  mov     eax, 1
@@ -3518,6 +3950,11 @@ v_jit_dce:
         je      .ra_y
         cmp     rax, OP_STBI
         je      .ra_y
+        ; 位图的写：bts / btsi 的 A 是被写进去的值，算读。
+        cmp     rax, OP_BTS
+        je      .ra_y
+        cmp     rax, OP_BTSI
+        je      .ra_y
         cmp     rax, OP_LDIW
         je      .ra_y
         cmp     rax, OP_OUT
@@ -3554,6 +3991,24 @@ v_jit_dce:
         cmp     rax, OP_LDW
         je      .rb_y
         cmp     rax, OP_STW
+        je      .rb_y
+        ; 数组类的 B 位是 (base<<32 | 下标槽)，下标槽真的被读。
+        ; 漏掉这一组会把「装下标的 ldi」当死代码删掉，于是地址算成
+        ; 上一个残留值：b[5]=0 写到了 b[1] 上（base=0 时打包值和槽号
+        ; 长得一模一样，掩码不掉）。u8 / 位图都吃这一条。
+        cmp     rax, OP_LDAX
+        je      .rb_y
+        cmp     rax, OP_STAX
+        je      .rb_y
+        cmp     rax, OP_LDB
+        je      .rb_y
+        cmp     rax, OP_STB
+        je      .rb_y
+        cmp     rax, OP_BT
+        je      .rb_y
+        cmp     rax, OP_BTS
+        je      .rb_y
+        cmp     rax, OP_BTR
         je      .rb_y
         xor     eax, eax
         ret

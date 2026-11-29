@@ -57,8 +57,10 @@ def main():
     pin_process()
 
     aot = os.path.join(HERE, "nsieve_aot.exe")
+    aotb = os.path.join(HERE, "nsieve_bit_aot.exe")
     print("building Vylog AOT ...", flush=True)
     subprocess.run([VY, f"-aot={aot}", "nsieve.vy"], capture_output=True, text=True, cwd=HERE)
+    subprocess.run([VY, f"-aot={aotb}", "nsieve_bit.vy"], capture_output=True, text=True, cwd=HERE)
 
     cases = [
         ("C u8  malloc",  [os.path.join(HERE, "nsieve_timed_u8.exe"), "4"]),
@@ -66,8 +68,10 @@ def main():
         ("C u64 calloc",  [os.path.join(HERE, "nsieve_zero.exe"), "4"]),
         ("C u64 reuse",   [os.path.join(HERE, "nsieve_reuse.exe"), "4"]),
         ("Go []bool",     [os.path.join(HERE, "nsieve_timed_go.exe")]),
-        ("Vylog-JIT",     [VY, "nsieve.vy"]),
-        ("Vylog-AOT",     [aot]),
+        ("Vylog-JIT-u8",  [VY, "nsieve.vy"]),
+        ("Vylog-AOT-u8",  [aot]),
+        ("Vylog-JIT-bit", [VY, "nsieve_bit.vy"]),
+        ("Vylog-AOT-bit", [aotb]),
     ]
     PAT = r"elapsed \(ns\): (\d+)|kernel wall \(ns\): (\d+)"
 

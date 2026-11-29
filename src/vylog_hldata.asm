@@ -27,6 +27,8 @@ g_hl_lbf        dq 0
 g_hl_lbrk       dq 0
 g_hl_lcnt       dq 0
 g_hl_copch      dq 0            ; 复合赋值的运算符字符 (+ - * / %)
+g_hl_sop        dq 0            ; 小元素数组：寄存器下标版的 opcode（ldb / bt）
+g_hl_sop2       dq 0            ; 小元素数组：常量下标版的 opcode（ldbi / bti）
 g_hl_clbt      dq 0            ; 当前这一格比较的真落点
 g_hl_clbf      dq 0            ; 当前这一格比较的假落点
 g_hl_cop        dq 0            ; 条件格的 opcode
@@ -102,6 +104,7 @@ op_names:
         dq o_muli, o_mod, o_modi
         dq o_emit, o_patch, o_jmpi
         dq o_ldb, o_stb, o_ldbi, o_stbi
+        dq o_bt, o_bts, o_btr, o_bti, o_btsi, o_btri
 
 o_nop   db 'nop',0
 o_ldi   db 'ldi',0
@@ -141,6 +144,12 @@ o_ldb   db 'ldb',0
 o_stb   db 'stb',0
 o_ldbi  db 'ldbi',0
 o_stbi  db 'stbi',0
+o_bt    db 'bt',0
+o_bts   db 'bts',0
+o_btr   db 'btr',0
+o_bti   db 'bti',0
+o_btsi  db 'btsi',0
+o_btri  db 'btri',0
 
 ; 编译错误信息
 hl_msgs:

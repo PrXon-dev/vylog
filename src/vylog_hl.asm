@@ -30,6 +30,7 @@ KIND_SCALAR = 1
 KIND_ARRAY  = 2
 KIND_REG    = 3              ; 常驻寄存器：名字直接就是 r0..r9 之一
 KIND_U8     = 4              ; 字节数组：每元素 1 字节，走 ldb/stb
+KIND_BIT    = 5              ; 位图：每元素 1 bit，走 bt/bts/btr
 
 NREG        = 6              ; 可分配给变量的寄存器数 r0..r5
 ;
@@ -973,8 +974,21 @@ hl_atom:
 .idx:   cmp     qword [rbx+HL_KIND], KIND_ARRAY
         je      .idx64
         cmp     qword [rbx+HL_KIND], KIND_U8
-        jne     .notarr
-        ; ---- u8 读取：走 ldb / ldbi（字节寻址） ----
+        je      .sidx
+        cmp     qword [rbx+HL_KIND], KIND_BIT
+        je      .sidx
+        jmp     .notarr
+        ; ---- 小元素数组（u8 / bit）读取 ----
+        ; 两者寻址形状相同（base<<32|idx），只有 opcode 不同，
+        ; 所以共用一段代码，按 KIND 选 opcode 三元组。
+.sidx:  mov     r15d, OP_LDB            ; 寄存器下标
+        mov     r13d, OP_LDBI           ; 常量下标
+        cmp     qword [rbx+HL_KIND], KIND_U8
+        je      .sidxk
+        mov     r15d, OP_BT
+        mov     r13d, OP_BTI
+.sidxk: mov     [g_hl_sop], r15         ; 暂存：寄存器下标版
+        mov     [g_hl_sop2], r13        ; 常量下标版
         inc     rsi
         call    hl_ws
         mov     r14, rsi
@@ -989,11 +1003,11 @@ hl_atom:
         cmp     byte [rsi], ']'
         jne     .uidxback
         inc     rsi
-        mov     rcx, OP_LDBI
+        mov     rcx, [g_hl_sop2]
         mov     r8, r12
         mov     r9, [rbx+HL_ADDR]
         call    hl_emit
-        mov     [rax+C_TTRUE], r13      ; ldbi 的立即数走 TTRUE 位
+        mov     [rax+C_TTRUE], r13      ; 常量下标的立即数走 TTRUE 位
         jmp     .out
 .uidxback: mov  rsi, r14
 .uidxgen:
@@ -1009,7 +1023,7 @@ hl_atom:
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
         or      rax, r13
-        mov     rcx, OP_LDB
+        mov     rcx, [g_hl_sop]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -1031,7 +1045,7 @@ hl_atom:
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
         or      rax, r13
-        mov     rcx, OP_LDB
+        mov     rcx, [g_hl_sop]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -1790,17 +1804,32 @@ hl_stmt:
         call    hl_ws
         cmp     byte [rsi], '['
         je      .varr
-        ; ---- 字节数组： var a = u8[n] ----
+        ; ---- 字节数组 / 位图： var a = u8[n] 或 var a = bit[n] ----
         ; 不引入 [u8; N] 这种新语法，避免和老数组字面量冲突。
-        ; u8[0] 之外不需要写元素：scratch 由 VirtualAlloc 清零提交，
-        ; 新分配的字节区天然全 0。
+        ; 元素区不需要显式清零：scratch 由 VirtualAlloc 提交，天然全 0。
         cmp     byte [rsi], 'u'
-        jne     .notu8
+        jne     .trybit
         cmp     byte [rsi+1], '8'
-        jne     .notu8
+        jne     .trybit
         cmp     byte [rsi+2], '['
-        jne     .notu8
+        jne     .trybit
         add     rsi, 3
+        mov     r13d, KIND_U8
+        mov     r15d, 7                 ; 元素 -> word 的进位常量
+        jmp     .allocsmall
+.trybit:
+        cmp     byte [rsi], 'b'
+        jne     .notu8
+        cmp     byte [rsi+1], 'i'
+        jne     .notu8
+        cmp     byte [rsi+2], 't'
+        jne     .notu8
+        cmp     byte [rsi+3], '['
+        jne     .notu8
+        add     rsi, 4
+        mov     r13d, KIND_BIT
+        mov     r15d, 63                ; 每 word 装 64 位
+.allocsmall:
         call    hl_ws
         call    hl_num
         mov     r14, rax                ; 元素个数
@@ -1810,10 +1839,16 @@ hl_stmt:
         cmp     byte [rsi], ']'
         jne     .badbrack
         inc     rsi
-        ; 按 word 记长度：ceil(n/8)，保证两种数组混用时地址不重叠
-        mov     r15, r14
-        add     r15, 7
-        shr     r15, 3
+        ; 按 word 记账：u8 是 ceil(n/8)，bit 是 ceil(n/64)，
+        ; 两种数组与 64 位数组共用同一个游标，混用不会重叠
+        mov     rax, r14
+        add     rax, r15
+        mov     cl, 3
+        cmp     r13d, KIND_U8
+        je      .sh8
+        mov     cl, 6
+.sh8:   shr     rax, cl
+        mov     r15, rax
         mov     rax, [g_hl_word]
         mov     rcx, rax
         add     rcx, r15
@@ -1822,10 +1857,13 @@ hl_stmt:
         mov     [g_hl_word], rcx
         mov     rcx, [g_hl_vname]
         mov     rdx, [g_hl_vlen]
-        mov     r8d, KIND_U8
+        mov     r8, r13
         mov     r9, rax                 ; 基址（word 号）
         mov     r10, r14                ; 逻辑长度（元素）
         call    hl_symdef
+        test    rax, rax
+        jz      .badsym
+        jmp     .out
         test    rax, rax
         jz      .badsym
         jmp     .out
@@ -2290,8 +2328,13 @@ hl_stmt:
         call    hl_expr
         jmp     .out
 .asgx:  cmp     qword [rbx+HL_KIND], KIND_ARRAY
-        jne     .asgu8
-        inc     rsi
+        je      .asg64
+        cmp     qword [rbx+HL_KIND], KIND_U8
+        je      .asgu8
+        cmp     qword [rbx+HL_KIND], KIND_BIT
+        je      .asgu8
+        jmp     .notarr
+.asg64: inc     rsi
         call    hl_ws
         ; 下标是常驻寄存器？ 用 stax 一格写回
         mov     r14, rsi
@@ -2410,7 +2453,15 @@ hl_stmt:
 ;--------------- u8 数组元素写 ----------------
 ; 形式与 64 位数组完全同构，只是 opcode 换成 stb / stbi。
 ; 下标是常驻寄存器时一格 stb 完成；常量下标走 stbi。
-.asgu8: inc     rsi
+.asgu8: mov     r15d, OP_STB           ; 寄存器下标写
+        mov     r13d, OP_STBI          ; 常量下标写
+        cmp     qword [rbx+HL_KIND], KIND_U8
+        je      .asgu8k
+        mov     r15d, OP_BTS
+        mov     r13d, OP_BTSI
+.asgu8k: mov    [g_hl_sop], r15
+        mov     [g_hl_sop2], r13
+        inc     rsi
         call    hl_ws
         mov     r14, rsi
         call    hl_atom_reg
@@ -2444,7 +2495,7 @@ hl_stmt:
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
         or      rax, r15
-        mov     rcx, OP_LDB
+        mov     rcx, [g_hl_sop]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -2455,7 +2506,7 @@ hl_stmt:
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
         or      rax, r15
-        mov     rcx, OP_STB
+        mov     rcx, [g_hl_sop]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -2475,7 +2526,7 @@ hl_stmt:
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
         or      rax, r15
-        mov     rcx, OP_STB
+        mov     rcx, [g_hl_sop]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -2509,7 +2560,7 @@ hl_stmt:
         mov     rax, [rbx+HL_ADDR]
         shl     rax, 32
         or      rax, r15
-        mov     rcx, OP_STB
+        mov     rcx, [g_hl_sop]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
