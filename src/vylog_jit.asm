@@ -1340,16 +1340,34 @@ jx_bitaddr:
         mov     r8d, 7
         jmp     je_b
 
-; mov rax, [r14+rcx*8]   （49 8B 04 CE）
-jx_memload:
-        mov     r8d, 0x49
+; mov <reg>, [r14+rcx*8]    r9 = 目标寄存器（0..15）
+; 49 8B /r  04 CE  —— modrm.reg 承载目标，REX.R 扩展第 4 位
+;
+; 旧版固定写 rax，调用方再发一条 `mov rbx,rax` 把值搬进目标槽：
+; 两条指令、一条纯搬运。arr 的内层循环（s = s + a[j]）就是被这条
+; 白交的搬运拖慢的。
+jx_memload_r:
+        mov     r8d, r9d
+        shr     r8d, 3
+        and     r8d, 1
+        shl     r8d, 2
+        or      r8d, 0x49               ; REX.W|B|R
         call    je_b
         mov     r8d, 0x8B
         call    je_b
         mov     r8d, 0x04
+        mov     eax, r9d
+        and     eax, 7
+        shl     eax, 3
+        or      r8d, eax                ; modrm.reg = 目标
         call    je_b
         mov     r8d, 0xCE
         jmp     je_b
+
+; mov rax, [r14+rcx*8]   （49 8B 04 CE）
+jx_memload:
+        xor     r9, r9
+        jmp     jx_memload_r
 
 ; mov [r14+rcx*8], rax   （49 89 04 CE）
 jx_memstore:
@@ -2340,13 +2358,22 @@ v_jit_compile:
         mov     r9, 1
         call    jx_gslot                ; mov rcx, B
         call    jx_maskrcx
+        ; 直接读进目标槽：目标不在池里（rax）时退回两段式。
+        mov     rcx, [r14+C_A]
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .ldw_two
+        mov     r9, rdx
+        call    jx_memload_r            ; mov Rdst, [r14+rcx*8]
+        jmp     .plain
+.ldw_two:
         call    jx_memload              ; mov rax, [r14+rcx*8]
         mov     rcx, [r14+C_A]
         xor     r9, r9
-        call    jx_sslot                ; mov A, rax
+        call    jx_sslot
         jmp     .plain
 
-; stw A, B : mem[A] = B
 .c_stw:
         mov     rcx, [r14+C_B]
         xor     r9, r9
@@ -2389,24 +2416,24 @@ v_jit_compile:
         mov     [g_jit_sb], rcx         ; 基址
         mov     rcx, rax
         mov     r9, 1
-        call    jx_gslot                ; mov rcx, Ridx
-        cmp     qword [g_jit_sb], 0
-        je      .ldax_mask
-        mov     r8d, 0x48               ; add rcx, base
-        call    je_b
-        mov     r8d, 0x81
-        call    je_b
-        mov     r8d, 0xC1
-        call    je_b
-        mov     r8d, dword [g_jit_sb]
-        call    je_d
-.ldax_mask:
+        call    jx_gslot_base           ; mov rcx, Ridx + base（一条 lea）
         call    jx_maskrcx
-        call    jx_memload
+        ; 直接读进目标槽：省掉「读进 rax + 搬运到目标」的第二条。
+        ; 目标在池里才有意义——目标落内存时那条读本来就得借 rax。
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .ldax_two
+        mov     r9, rdx
+        call    jx_memload_r            ; mov Rdst, [r14+rcx*8]
+        jmp     .plain
+.ldax_two:
+        call    jx_memload              ; mov rax, [r14+rcx*8]
         mov     rcx, [r14+C_A]
         xor     r9, r9
         call    jx_sslot
         jmp     .plain
+
 
 ; stax A, (base<<32|idx) : mem[base + Ridx] = A
 .c_stax:
