@@ -1859,8 +1859,7 @@ v_jit_compile:
         call    je_b
         mov     r8d, 0x87
         call    je_b
-        mov     ecx, dword [g_jit_aval]
-        shl     ecx, 3
+        mov     ecx, dword [g_jit_aval] ; 已是字节位移，不能再 shl 3
         mov     r8d, ecx
         call    je_d
         mov     r8d, dword [g_jit_aval]
@@ -1903,8 +1902,7 @@ v_jit_compile:
         call    je_b
         mov     r8d, 0x87
         call    je_b
-        mov     ecx, dword [g_jit_aval]
-        shl     ecx, 3
+        mov     ecx, dword [g_jit_aval] ; 已是字节位移，不能再 shl 3
         mov     r8d, ecx
         call    je_d
         mov     r8d, dword [r14+C_B]
