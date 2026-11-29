@@ -2159,7 +2159,7 @@ hl_stmt:
         mov     r8, [g_hl_lbrk]
         call    hl_fixup
         jmp     .out
-.cont:  cmp     qword [g_hl_lcnt], 0
+.cont:  cmp     qword [g_hl_lcnt], -1
         je      .notloop
         mov     rcx, OP_JMP
         xor     r8d, r8d
@@ -2794,7 +2794,7 @@ hl_leave:
         mov     qword [g_hl_lbt], 0
         mov     qword [g_hl_lbf], 0
         mov     qword [g_hl_lbrk], 0
-        mov     qword [g_hl_lcnt], 0
+        mov     qword [g_hl_lcnt], -1
 .o:     ret
 
 ;=====================================================================
