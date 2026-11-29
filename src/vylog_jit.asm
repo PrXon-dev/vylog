@@ -1103,6 +1103,82 @@ jx_bmemstore:
         mov     r8d, 0x0E
         jmp    je_b
 
+; lea rcx, [rIdx+disp32]     —— 地址 = 基址常量 + 环形索引
+;   r11 = 索引寄存器（0..15），ecx = 基址字节偏移
+;
+; 旧发码是 `mov rcx,rIdx` + `add rcx,imm32` 两条，各 3+7 字节。
+; 一条 lea 既是 3+4 字节又省掉一次对 rcx 的写依赖。数组访问的热路径
+; 每次都要做一遍这个加法（nsieve 的内层每元素一次）。
+jx_learcx:
+        mov     r8d, r11d
+        shr     r8d, 3
+        and     r8d, 1
+        or      r8d, 0x48
+        call    je_b
+        mov     r8d, 0x8D
+        call    je_b
+        mov     r8d, 0x88
+        mov     eax, r11d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+        mov     r8d, ecx
+        jmp    je_d
+
+; mov byte [r14+rcx], imm8    （41 C6 04 0E ib）
+;   ecx = 源值（只取低 8 位，与 u8 的截断语义一致）
+;
+; 源是块内已知常量时走这条路：旧路径要先把常量搬进一个寄存器
+; （movabs + mov reg,reg 两条），再用 al 存字节。常量写字节在 x86 上
+; 本来就有立即数形态，一条就够。
+jx_bmemstore_i:
+        mov     r8d, 0x41
+        call    je_b
+        mov     r8d, 0xC6
+        call    je_b
+        mov     r8d, 0x04
+        call    je_b
+        mov     r8d, 0x0E
+        call    je_b
+        mov     r8d, ecx
+        jmp    je_b
+; mov rcx, <slot> + base   —— 数组下标取址
+;   rcx = 槽号, [g_jit_sb] = 基址字节偏移
+;
+; 寄存器槽走一条 lea；内存槽退回 mov + add。旧路径无条件发
+; 「mov rcx,Ridx / add rcx,imm32」两条，而 lea 一条就够。
+jx_gslot_base:
+        mov     [g_jit_t0], r9
+        call    jx_opnd
+        test    rax, rax
+        jz      .m
+        cmp     qword [g_jit_sb], 0
+        je      .plainmov
+        mov     r11, rdx
+        mov     ecx, dword [g_jit_sb]
+        jmp     jx_learcx
+.plainmov:
+        mov     r11, rdx
+        mov     r9d, 1
+        mov     r10b, 0x8B
+        jmp     jx_rr
+.m:     mov     ecx, edx
+        mov     r10b, 0x8B
+        xor     r9, r9
+        call    jx_rm
+        cmp     qword [g_jit_sb], 0
+        je      .o
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, dword [g_jit_sb]
+        jmp    je_d
+.o:     ret
+
+
 ;---------------------------------------------------------------------
 ;  位图：bt / bts / btr [r14+rcx], rax
 ;  r10b = 0xA3(bt) / 0xAB(bts) / 0xB3(btr)
@@ -2428,6 +2504,14 @@ v_jit_compile:
 
 ;----------------- stb A, (base<<32|idx) : byte[base*8 + Ridx] = A
 .c_stb:
+        ; 源是块内已知常量时走立即数形态：mov byte [r14+rcx], imm8。
+        ; 旧路径要先 movabs 把常量装进寄存器、再 mov reg,reg 搬一次、
+        ; 最后才 mov [..], al —— 每条字节写多发两条纯搬运。nsieve 的
+        ; 内层筛环每元素一次，这就是 u8 落地后还慢的主因。
+        mov     rcx, [r14+C_A]
+        call    v_kget
+        test    rax, rax
+        jnz     .stb_const
         ; 先取源值再算地址：jx_gslot 算地址时用 rcx，会毁掉源。
         mov     rcx, [r14+C_A]
         xor     r9, r9
@@ -2446,18 +2530,7 @@ v_jit_compile:
         mov     [g_jit_sb], rcx
         mov     rcx, rax
         mov     r9, 1
-        call    jx_gslot
-        cmp     qword [g_jit_sb], 0
-        je      .stb_mask
-        mov     r8d, 0x48
-        call    je_b
-        mov     r8d, 0x81
-        call    je_b
-        mov     r8d, 0xC1
-        call    je_b
-        mov     r8d, dword [g_jit_sb]
-        call    je_d
-.stb_mask:
+        call    jx_gslot_base           ; 下标 + 基址（一条 lea）
         call    jx_bmaskrcx
         ; 源值搬回 rax（jx_bmemstore 的源固定是 al）
         mov     r11, [g_jit_stax_v]
@@ -2478,6 +2551,21 @@ v_jit_compile:
 .stb_go:
         call    jx_bmemstore
         jmp     .plain
+.stb_const:
+        mov     [g_jit_aval], rdx
+        mov     rax, [r14+C_B]
+        mov     rcx, rax
+        shr     rcx, 32
+        shl     rcx, 3
+        and     eax, 0FFFFh
+        mov     [g_jit_sb], rcx
+        mov     rcx, rax
+        mov     r9, 1
+        call    jx_gslot_base
+        call    jx_bmaskrcx
+        mov     ecx, dword [g_jit_aval]
+        call    jx_bmemstore_i
+        jmp     .plain
 
 ;----------------- ldbi A, base, imm : A = byte[base*8 + imm]
 ; 下标是编译期常量（在 C_TTRUE 位）。地址整段编译期可算，直接发
@@ -2496,7 +2584,12 @@ v_jit_compile:
         jmp     .plain
 
 ;----------------- stbi A, base, imm : byte[base*8 + imm] = A
+
 .c_stbi:
+        mov     rcx, [r14+C_A]
+        call    v_kget
+        test    rax, rax
+        jnz     .stbi_const
         mov     rcx, [r14+C_A]
         xor     r9, r9
         call    jx_gslot                ; mov rax, A
@@ -2527,6 +2620,17 @@ v_jit_compile:
 .stbi_go:
         call    jx_bmemstore
         jmp     .plain
+.stbi_const:
+        mov     [g_jit_aval], rdx
+        mov     rcx, [r14+C_B]
+        shl     rcx, 3
+        add     rcx, [r14+C_TTRUE]
+        and     rcx, SCRATCH_W*8-1
+        call    jx_ecx_imm
+        mov     ecx, dword [g_jit_aval]
+        call    jx_bmemstore_i
+        jmp     .plain
+
 
 ;----------------- 位图：bt / bts / btr
 ;
@@ -4023,10 +4127,24 @@ v_jit_dce:
         je      .fa_y
         cmp     rax, OP_JNZ
         je      .fa_y
+        ; u8 写入：A 位是被存的值，而发码器有立即数形态
+        ; （stb -> mov byte [mem],imm8）。把它算作可折，前面那条
+        ; `ldi 槽,0` 才能被 DCE 删掉。漏在这里的代价是 nsieve
+        ; 内层每元素多发一条 `movabs $0,rbp`（实测 18%）。
+        ;
+        ; 位图的 bts/btsi 不能列进来：它生成的码是
+        ; test al,1 / jz / or byte[..],r12b 这类分支形态，源值必须
+        ; 先在寄存器里备好，没有立即数版本。曾经误列过，结果 ldi 被
+        ; 删、bts 读到垃圾，nsieve_bit 输出全错。
+        cmp     rax, OP_STB
+        je      .fa_y
+        cmp     rax, OP_STBI
+        je      .fa_y
         xor     eax, eax
         ret
 .fa_y:  mov     eax, 1
         ret
+
 
 .foldable_b:
         cmp     rax, OP_LT
