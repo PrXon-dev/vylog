@@ -150,6 +150,143 @@ v_self_path:
         ret
 
 ;---------------------------------------------------------------------
+;  只读文件头  in: rcx = 路径, rdx = 要读的字节数
+;  out: rax = 缓冲（至少读满 4 KB 或整个文件）, 0 = 失败
+;  长度记在 [g_hdr_len]
+;---------------------------------------------------------------------
+v_file_hdr:
+        push    rbx
+        push    rsi
+        push    r12
+        push    r13
+        sub     rsp, 0x38
+        mov     rbx, rcx
+        mov     r12, rdx
+        mov     edx, GENERIC_READ_
+        xor     r8d, r8d
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], OPEN_EXISTING_
+        mov     qword [rsp+0x28], FILE_ATTR_NORMAL
+        mov     rcx, rbx
+        call    [k_CreateFileA]
+        cmp     rax, -1
+        je      .fail
+        mov     r13, rax
+        mov     rcx, r13
+        xor     edx, edx
+        call    [k_GetFileSize]
+        cmp     rax, r12
+        jae     .szok
+        mov     r12, rax                ; 文件比窗口还小：整个读
+.szok:
+        lea     rcx, [r12+16]
+        call    v_alloc_rw
+        test    rax, rax
+        jz      .close_fail
+        mov     rbx, rax
+        mov     rcx, r13
+        mov     rdx, rbx
+        mov     r8d, r12d
+        lea     r9, [rsp+0x30]
+        mov     qword [rsp+0x20], 0
+        call    [k_ReadFile]
+        test    rax, rax
+        jz      .free_fail
+        mov     rcx, [rsp+0x30]
+        test    rcx, rcx
+        jz      .free_fail
+        mov     [g_hdr_len], rcx
+        mov     rcx, r13
+        call    [k_CloseHandle]
+        mov     rax, rbx
+        jmp     .out
+.free_fail:
+        mov     rcx, rbx
+        xor     edx, edx
+        call    [k_VirtualFree]
+.close_fail:
+        mov     rcx, r13
+        call    [k_CloseHandle]
+.fail:  xor     eax, eax
+.out:   add     rsp, 0x38
+        pop     r13
+        pop     r12
+        pop     rsi
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  读文件中一段  in: rcx = 路径, rdx = 偏移, r8 = 长度
+;  out: rax = 缓冲（独立分配，长度向上取整到页）, 0 = 失败
+;---------------------------------------------------------------------
+v_file_at:
+        push    rbx
+        push    rsi
+        push    r12
+        push    r13
+        push    r14
+        sub     rsp, 0x40        ; 5 push + 0x40 = 16 对齐（Win64 调用约定）
+        mov     rbx, rcx
+        mov     r12, rdx
+        mov     r13, r8
+        mov     edx, GENERIC_READ_
+        xor     r8d, r8d
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], OPEN_EXISTING_
+        mov     qword [rsp+0x28], FILE_ATTR_NORMAL
+        mov     rcx, rbx
+        call    [k_CreateFileA]
+        cmp     rax, -1
+        je      .fail
+        mov     r14, rax
+        mov     rcx, r14
+        mov     rdx, r12
+        xor     r8d, r8d
+        mov     r9d, 0                  ; FILE_BEGIN
+        call    [k_SetFilePointer]
+        cmp     eax, -1
+        je      .close_fail
+        mov     rcx, r13
+        add     rcx, 4095
+        and     rcx, -4096
+        call    v_alloc_rw
+        test    rax, rax
+        jz      .close_fail
+        mov     rbx, rax
+        mov     [g_aot_blkbuf], rax
+        mov     rcx, r14
+        mov     rdx, rbx
+        mov     r8d, r13d
+        lea     r9, [rsp+0x38]
+        mov     qword [rsp+0x20], 0
+        call    [k_ReadFile]
+        test    rax, rax
+        jz      .free_fail
+        mov     rcx, [rsp+0x38]
+        test    rcx, rcx
+        jz      .free_fail
+        mov     rcx, r14
+        call    [k_CloseHandle]
+        mov     rax, rbx
+        jmp     .out
+.free_fail:
+        mov     rcx, rbx
+        xor     edx, edx
+        call    [k_VirtualFree]
+        mov     qword [g_aot_blkbuf], 0
+.close_fail:
+        mov     rcx, r14
+        call    [k_CloseHandle]
+.fail:  xor     eax, eax
+.out:   add     rsp, 0x40
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rsi
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
 ;  整文件读入  in: rcx = 路径  out: rax = 缓冲, rdx = 长度（0 = 失败）
 ;---------------------------------------------------------------------
 v_file_slurp:
@@ -579,25 +716,38 @@ v_aot_boot:
         call    [k_GetModuleFileNameA]
         test    rax, rax
         jz      .no
-        lea     rcx, [g_self_path]
-        call    v_file_slurp
+        ; 只读文件头：3.4 MB 的镜像整块读进来只为找节表，
+        ; 每次启动就白付一次磁盘/页映射钱。先读 4 KB，定位到
+        ; 'vaot' 节之后再按需读那一块。
+        mov     rcx, g_self_path
+        mov     rdx, 4096
+        call    v_file_hdr
         test    rax, rax
         jz      .no
-        mov     rbx, rax                ; 文件镜像
+        mov     rbx, rax                ; 头部缓冲
 
         mov     eax, dword [rbx+3Ch]
+        cmp     rax, 4096-24-256
+        jae     .nofree
         add     rax, rbx
         mov     r15, rax
         cmp     word [r15+4], 8664h
-        jne     .no
+        jne     .nofree
         movzx   ebp, word [r15+6]
         movzx   eax, word [r15+20]
         lea     rsi, [r15+24]
         lea     rdi, [rsi+rax]
+        mov     rax, rdi
+        sub     rax, rbx
+        mov     rcx, rbp
+        imul    rcx, rcx, 40
+        add     rax, rcx
+        cmp     rax, [g_hdr_len]        ; 节表整个落在头部缓冲里吗
+        ja      .nofree
 
         xor     r12, r12
 .find:  cmp     r12, rbp
-        jae     .no
+        jae     .nofree
         mov     rax, r12
         imul    rax, rax, 40
         add     rax, rdi
@@ -607,7 +757,16 @@ v_aot_boot:
         jmp     .find
 .hit:
         mov     r13d, dword [rax+20]    ; PointerToRawData
-        add     r13, rbx                ; r13 = 块基址
+        mov     r10d, dword [rax+16]    ; SizeOfRawData
+
+        ; 把 'vaot' 那一块单独读出来（只有几十 KB，不是 3.4 MB）
+        mov     rcx, g_self_path
+        mov     rdx, r13
+        mov     r8, r10
+        call    v_file_at
+        test    rax, rax
+        jz      .nofree
+        mov     r13, rax                ; r13 = 块基址（独立缓冲）
 
         cmp     dword [r13+AOT_H_MAGIC], AOT_MAGIC
         jne     .no
@@ -648,15 +807,57 @@ v_aot_boot:
         call    [k_VirtualProtect]
 
         ; ---- 跑 ----
+        ; 计时口径与解释器/JIT 对齐：只掐内核本身，不含读镜像、
+        ; 拷格表、建可执行页这些一次性启动成本，否则启动费会把
+        ; 「每格多少纳秒」整个淹掉。
+        call    v_tsc
+        mov     [rsp+0x38], rax
+        call    v_qpc
+        mov     [rsp+0x40], rax
+
         mov     rcx, [g_state+G_SLOTBASE]
         mov     rdx, [g_state+G_OUTBUF]
         mov     r8, [g_scratch]
         mov     rax, rbp
         call    rax
+        mov     [rsp+0x28], rax
+        ; 放开头部/块缓冲，免得驻留集平白多出几 MB
+        mov     rcx, [g_aot_blkbuf]
+        test    rcx, rcx
+        jz      .nodrop
+        xor     edx, edx
+        call    [k_VirtualFree]
+        mov     qword [g_aot_blkbuf], 0
+.nodrop:
+
+        call    v_tsc
+        sub     rax, [rsp+0x38]
+        mov     [g_aot_cyc], rax
+        call    v_qpc
+        mov     rdx, rax
+        mov     rcx, [rsp+0x40]
+        call    v_ns
+        mov     [g_aot_ns], rax
+
+        lea     rcx, [s_k_jitcyc]
+        mov     rdx, [g_aot_cyc]
+        call    v_kv
+        lea     rcx, [s_k_jitns]
+        mov     rdx, [g_aot_ns]
+        call    v_kv
+
+        ; 启动成本：从进程进来到内核开始，含读镜像/定位节/装表。
+        ; 与解释器口径一致，直接可比。
+        mov     rdx, [rsp+0x40]
+        mov     rcx, [g_boot_q0]
+        call    v_ns
+        mov     rdx, rax
+        lea     rcx, [s_k_bootns]
+        call    v_kv
 
         ; 步数
         lea     rcx, [s_aot_k4]
-        mov     rdx, rax
+        mov     rdx, [rsp+0x28]
         call    v_kv
 
         ; 输出
@@ -679,6 +880,13 @@ v_aot_boot:
         call    v_puts
         mov     eax, 1
         jmp     .out
+.nofree:
+        ; 头读到了但不是产物：把头缓冲还掉，让调用方走正常编译路径
+        test    rbx, rbx
+        jz      .no
+        mov     rcx, rbx
+        xor     edx, edx
+        call    [k_VirtualFree]
 .no:    xor     eax, eax
 .out:   add     rsp, 0x48
         pop     r15
@@ -708,6 +916,10 @@ g_aot_blk       dq 0
 g_aot_pad       dq 0
 g_aot_rva       dq 0
 g_aot_rv        dq 0
+g_aot_cyc       dq 0
+g_aot_ns        dq 0
+g_aot_blkbuf    dq 0
+g_hdr_len       dq 0
 
 s_aot_ok        db 13,10,'[AOT] full compile -> ',0
 s_aot_k1        db '  static cells',0

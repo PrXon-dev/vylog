@@ -14,3 +14,6 @@ bench_vs/*.exe
 *.log
 *.heapsnapshot
 __pycache__/
+
+# AOT 产物临时目录
+.aot/

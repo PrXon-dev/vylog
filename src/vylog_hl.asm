@@ -2423,6 +2423,8 @@ v_phase_hl:
         mov     r12, rax
         call    v_qpc
         mov     [g_hl_q0], rax
+        call    v_qpc
+        mov     [g_hl_qc], rax          ; 编译起点，供「编译耗时」单独报
         ; ---- 先试特化：有回边且全部操作数落在 slot0..9 才编译 ----
         cmp     qword [g_nocomp], 0
         jne     .jitno                  ; -nocomp: 不做一次性特化，直接解释
@@ -2585,6 +2587,25 @@ v_phase_hl:
         call    v_ns
         mov     [g_hl_ns], rax
 
+        ; 编译 + 预热成本 = 总时间 − 内核时间。
+        ; AOT 省掉的正是这一段；长跑用例里它被内核淹没，
+        ; 短用例里它就是全部。分开报才看得见。
+        mov     rax, [g_jit_cyc]
+        test    rax, rax
+        jz      .nocmpns
+        mov     r8, 1000000000
+        mul     r8
+        mov     r8, [g_state+G_TSC_HZ]
+        test    r8, r8
+        jz      .nocmpns
+        xor     edx, edx
+        div     r8
+        mov     r8, [g_hl_ns]
+        sub     r8, rax
+        lea     rcx, [s_k_cmpns]
+        mov     rdx, r8
+        call    v_kv
+.nocmpns:
         push    r14
         lea     rcx, [s_hotokn]
         mov     rdx, [g_hot_okn]
@@ -2605,6 +2626,14 @@ v_phase_hl:
         call    v_kv
         lea     rcx, [s_k_ns]
         mov     rdx, [g_hl_ns]
+        call    v_kv
+        ; 进程内启动成本：从进来那一刻到内核开始跑，含编译 + JIT。
+        ; 这是 AOT 唯一真正省下的东西，单独报出来才对得上账。
+        mov     rdx, [g_hl_qc]
+        mov     rcx, [g_boot_q0]
+        call    v_ns
+        mov     rdx, rax
+        lea     rcx, [s_k_bootns]
         call    v_kv
         ; 每秒执行多少格（主循环步频）
         mov     rax, r14

@@ -219,6 +219,10 @@ start:
         call    [k_QueryPerformanceFrequency]
         mov     rax, [g_qpcf]
         mov     [g_state+G_QPCF], rax
+        ; 进程内起点：用于把「进来之后到内核开始」这段启动成本
+        ; 单独量出来。进程创建本身那一截在内核里，程序自己看不到。
+        call    v_qpc
+        mov     [g_boot_q0], rax
 
         ; 分配之前必须知道 -lowmem 开没开：v_cmdline 会重新扫一遍，
         ; 但那已经排在所有 VirtualAlloc 之后了。这里只做标志位预扫。
@@ -499,7 +503,10 @@ v_calib:
         call    [k_QueryPerformanceCounter]
         mov     rax, [rsp+0x28]
         sub     rax, [rsp+0x20]
-        cmp     rax, 160000
+        cmp     rax, 20000              ; 2 ms 窗口：TSC 频率的量化误差仍在
+                                        ; 0.02% 量级，够报纳秒；窗口再大就是
+                                        ; 白等——10 MHz 下 160000 tick 是 16 ms，
+                                        ; 会把每次启动都钉在 26 ms 以上。
         jb      .spin
         call    v_tsc
         sub     rax, rbx

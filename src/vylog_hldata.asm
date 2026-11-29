@@ -37,6 +37,7 @@ g_hl_cl         dq 0
 g_hl_lreg       dq 0
 g_hl_rreg       dq 0
 g_hl_q0         dq 0
+g_hl_qc         dq 0
 g_hl_ns         dq 0
 g_hl_nreg       dq 0
 g_hl_ncellref   dq 0

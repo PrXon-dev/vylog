@@ -95,6 +95,7 @@ g_mainsrc       dq 0
 g_mainilen      dq 0
 g_threads       dq 64 dup(?)
 g_qpcf          dq 0
+g_boot_q0       dq 0
 g_ck_cur        dq 0
 g_ck_oupos      dq 0
 g_ck_hist       dq 0
@@ -198,6 +199,8 @@ s_k_steps   db '  steps',0
 s_k_halt    db '  halted at cell',0
 s_k_cyc     db '  TSC cycles',0
 s_k_ns      db '  elapsed (ns)',0
+s_k_cmpns   db '  compile+warmup (ns)',0
+s_k_bootns  db '  boot to kernel (ns)',0
 s_k_cycstep db '  cycles per step (x1000)',0
 s_k_out     db '  output xor',0
 s_k_outn    db '  outputs',0
