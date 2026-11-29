@@ -326,6 +326,7 @@ kern_table:
   k_K32GetProcessMemoryInfo   dq RVA _K32GetProcessMemoryInfo
   k_GetModuleFileNameA        dq RVA _GetModuleFileNameA
   k_GetLastError              dq RVA _GetLastError
+  k_GetLogicalProcessorInformationEx dq RVA _GetLogicalProcessorInformationEx
   dq 0
 
 kern_name db 'KERNEL32.DLL',0
@@ -393,6 +394,9 @@ _VirtualProtect dw 0
 align 8
 _SetFilePointer dw 0
   db 'SetFilePointer',0
+align 8
+_GetLogicalProcessorInformationEx dw 0
+  db 'GetLogicalProcessorInformationEx',0
 align 8
 _K32GetProcessMemoryInfo dw 0
   db 'K32GetProcessMemoryInfo',0

@@ -49,6 +49,9 @@ g_jit_ncells    dq 0
 g_jit_runs      dq 0
 g_jit_cyc       dq 0
 g_jit_cur       dq 0
+g_bench_n       dq 0
+g_bench_i       dq 0
+g_jit_pad       dq 0
 g_jit_base      dq 0
 g_jit_start     dq 0   ; 编译起点格号（0 = 从表头；运行期生成区从这里进入）
 g_jit_end       dq 0   ; 编译终点格号（不含）
@@ -78,6 +81,7 @@ g_jit_ais       dq 0
 g_jit_aval      dq 0
 g_jit_bis       dq 0
 g_jit_bval      dq 0
+g_jit_fuse_next dq 0
 g_jit_sa        dq 0
 g_jit_sb        dq 0
 g_jit_stax_v    dq 0   ; stax 的源值寄存器（算地址前先存下）
@@ -463,6 +467,27 @@ jx_movsi:
         or      r8d, 0x06
         jmp     je_b
 
+
+;---------------------------------------------------------------------
+;  把当前发出位置对齐到 64 字节（一个完整的取指/uop bundle）。
+;
+;  实测：同一份 .jxcode，仅代码基址偏移不同，arr 的耗时能差 15.7%。
+;  热循环跨越 bundle 边界时，取指单元每轮要多取一次；对齐后这一段
+;  的布局就与基址无关，A/B 才测得到「代码质量」而不是「代码位置」。
+;---------------------------------------------------------------------
+jx_align:
+        mov     rax, [g_jit_cur]
+        sub     rax, [g_jit_base]
+        neg     rax
+        and     eax, 63
+        jz      .ao
+        mov     ecx, eax
+.af:    mov     r8d, 0x90
+        call    je_b
+        dec     ecx
+        jnz     .af
+.ao:    ret
+
 ;---------------------------------------------------------------------
 ;  rax 与槽之间搬运（madd/maddi 用）
 ;---------------------------------------------------------------------
@@ -779,7 +804,15 @@ v_alloc_rw:
         mov     r8d, 3000h
         mov     r9d, 4
         call    [k_VirtualAlloc]
-        add     rsp, 0x28
+        ; 加一段固定偏移：ASLR 让每次运行的代码基址不同，同一份
+        ; .jxcode 在不同 exe / 不同次运行里能差出 5% 的耗时（实测
+        ; 两个逐字节相同的产物 min 0.99x / med 1.048x）。把内核基址
+        ; 推到一个固定的页内偏移，A/B 才落在同一个取指布局上。
+        test    rax, rax
+        jz      .o
+        add     rax, [g_jit_pad]
+        and     rax, -64
+.o:     add     rsp, 0x28
         ret
 
 ;---------------------------------------------------------------------
@@ -1104,6 +1137,7 @@ v_jit_compile:
         mov     qword [g_jit_rej1], 0
         mov     qword [g_jit_rej2], 0
         mov     qword [g_jit_budget], 2000000000
+        mov     qword [g_jit_fuse_next], -1
 
         call    v_jit_hasloop
         test    rax, rax
@@ -1185,6 +1219,19 @@ v_jit_compile:
         ; 入口预算闸：只在进内核时查一次，
         ; 不再放在热回边上。
         call    jx_gate
+.align32:
+        mov     rax, [g_jit_cur]
+        sub     rax, rbp
+        and     eax, 31
+        jz      .aldone
+        mov     ecx, 32
+        sub     ecx, eax
+.alfill:
+        mov     r8d, 0x90
+        call    je_b
+        dec     ecx
+        jnz     .alfill
+.aldone:
         mov     rcx, [g_jit_start]
         call    jx_flush
         call    je_jmp
@@ -1193,6 +1240,16 @@ v_jit_compile:
         mov     r13, [g_jit_start]
 .cell:  cmp     r13, [g_jit_end]
         jae     .celld
+        cmp     r13, [g_jit_fuse_next]
+        jne     .nofuse
+        mov     qword [g_jit_fuse_next], -1
+        mov     rax, [g_jit_cur]
+        sub     rax, rbp
+        mov     [g_jit_off+r13*8], rax
+        call    jx_bump
+        inc     r13
+        jmp     .cell
+.nofuse:
         mov     rax, [g_jit_cur]
         sub     rax, rbp
         mov     [g_jit_off+r13*8], rax
@@ -1446,6 +1503,42 @@ v_jit_compile:
         ; A 与 B 落在同一个物理寄存器：mov 是恒等的，整格不发码。
         ; biz 里有 `mov 10,4` 这类搬运，槽 10 是临时槽、槽 4 是 tmp，
         ; 两者若都被分配了寄存器且恰为同一个，这条就是白发的。
+        cmp     qword [g_jit_ais], 0
+        je      .mov_nofuse
+        cmp     qword [g_jit_bis], 0
+        je      .mov_nofuse
+        lea     rax, [r13+1]
+        cmp     rax, [g_jit_end]
+        jae     .mov_nofuse
+        cmp     [r14+C_NEXT], rax
+        jne     .mov_nofuse
+        cmp     rax, JIT_MAXLOOP
+        jae     .mov_nofuse
+        cmp     qword [g_jit_target+rax*8], 0
+        jne     .mov_nofuse
+        mov     rdx, rax
+        shl     rdx, 6
+        add     rdx, [g_state+G_CELLS]
+        cmp     qword [rdx+C_OP], OP_MULI
+        jne     .mov_nofuse
+        mov     rcx, [rdx+C_A]
+        cmp     rcx, [r14+C_A]
+        jne     .mov_nofuse
+        mov     rcx, [rdx+C_B]
+        movsxd  rax, ecx
+        cmp     rax, rcx
+        jne     .mov_nofuse
+        lea     rax, [r13+2]
+        cmp     [rdx+C_NEXT], rax
+        jne     .mov_nofuse
+        mov     r9, [g_jit_aval]
+        mov     r11, [g_jit_bval]
+        mov     ecx, dword [rdx+C_B]
+        call    jx_imulimm
+        lea     rax, [r13+1]
+        mov     [g_jit_fuse_next], rax
+        jmp     .plain
+.mov_nofuse:
         cmp     qword [g_jit_ais], 0
         je      .mov_amem
         cmp     qword [g_jit_bis], 0
@@ -3384,11 +3477,38 @@ v_jit_run:
         sub     rsp, 0x20
         call    v_tsc
         mov     [rsp+0x18], rax
+        ; -bench=N：同一份机器码在进程内重复跑 N 次，只把最后一次的结果
+        ; 留下。进程启动、页错误、频率爬升这些一次性成本只摊在第一次上，
+        ; 于是 2 ms 级的循环可以从「每次都重启进程」的 ±20% 抖动里救出来。
+        ; 计数器必须放内存：内核把 rbp/rbx/r13/r15 全当寄存器池槽用，
+        ; 调用返回后寄存器里的计数已经不可信（第一版就是用 rbp 计数的，
+        ; 结果循环永远不结束）。
+        mov     rax, [g_bench_n]
+        mov     [g_bench_i], rax
+        test    rax, rax
+        jz      .b1
+.bN:    ; 内核出口会把 S_HALT 置 1、把 S_OUT 推进，第二趟一开始
+        ; 就会看见「已停机」。每次重跑前把系统槽和程序槽恢复成
+        ; 首次运行的初态（halt 标志与非 -1 的槽位），否则会空转。
+        mov     rdi, [g_state+G_SLOTBASE]
+        mov     qword [rdi+S_HALT*8], 0
+        mov     qword [rdi+S_JTGT*8], -1
+        mov     rdx, [g_state+G_OUTBUF]
+        mov     [rdi+S_OUT*8], rdx
         mov     rcx, [g_state+G_SLOTBASE]
         mov     rdx, [g_state+G_OUTBUF]
         mov     r8, [g_scratch]
         call    qword [g_jit_code]
         mov     [g_jit_res], rax
+        dec     qword [g_bench_i]
+        jnz     .bN
+        jmp     .bdone
+.b1:    mov     rcx, [g_state+G_SLOTBASE]
+        mov     rdx, [g_state+G_OUTBUF]
+        mov     r8, [g_scratch]
+        call    qword [g_jit_code]
+        mov     [g_jit_res], rax
+.bdone:
         call    v_tsc
         sub     rax, [rsp+0x18]
         add     [g_jit_cyc], rax

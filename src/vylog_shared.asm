@@ -53,6 +53,40 @@ g_sh_u          dq 0                   ; 当前用户号（内核会毁掉 r12/r
 g_sh_membuf    dq 0
 g_sh_cur_mem   dq 0
 g_sh_memsz     dq 0
+g_sh_par       dq 0                   ; -shared=N 时并行线程数（0 = 串行）
+g_sh_thr       dq 64 dup(?)           ; worker 句柄
+g_sh_thridx    dq 0
+g_sh_cur_u     dq 0                   ; 下一个待分配用户号（原子 CAS 抢）
+g_sh_force_ser dq 0
+g_sh_mainwork  dq 0
+g_sh_diag_threads dq 0
+g_sh_diag_tasks dq 0
+g_sh_diag_busy dq 0
+g_sh_diag_bindfail dq 0
+g_sh_nobind    dq 0
+g_sh_spawned   dq 0
+; ---- 常驻线程池 ----
+; 每轮 -shared 调用都 CreateThread+绑核+CloseHandle 一次，8 条线程的创建
+; 成本（实测约 155 µs/条）落在计时窗口里，wall 因此被虚高十几毫秒。
+; 池子只建一次：线程起来后自旋等 g_sh_pool_gen 变化，代计数一变就跑一轮，
+; 干完把 g_sh_pool_done 加一。派发路径只剩两次原子写，不再进内核。
+g_sh_pool_ready dq 0
+g_sh_pool_gen   dq 0                   ; 主线程递增，等于"开跑"信号
+g_sh_pool_done  dq 0                   ; worker 干完后递增
+g_sh_pool_n     dq 0                   ; 池内线程数
+g_sh_pool_quit  dq 0
+g_sh_pool_tsc0  dq 0                   ; 本轮统一起点（各线程自旋到它再开工）
+g_sh_pool_phase dq 0                   ; 1 = 抢占阶段，2 = 收尾阶段
+; ---- 物理核拓扑 ----
+; 这台 Core 5 205H 是 4 个 P 核（每核 2 条超线程，掩码 0x3/0xC/0x30/0xC0）
+; + 4 个 E 核（单线程，0x100..0x800），共 8 物理核 12 逻辑核。
+; 直接把 worker i 绑到逻辑 CPU i 会把 0、1 号塞进同一个物理核，
+; 两条线程互抢同一个核的执行资源 —— 2 用户实测 busy 是墙钟的 4.46 倍，
+; 就是这个形状。所以先探拓扑，按「一物理核一条线程」挑逻辑 CPU。
+g_sh_pcore      dq 16 dup(?)           ; 每个物理核挑一个逻辑 CPU 号
+g_sh_npcores    dq 0
+g_sh_ponly      dq 0                   ; -ponly：只用 P 核
+g_sh_peff       dq 16 dup(?)           ; 每个物理核的 EfficiencyClass
 
 s_sh_tag        db 13,10,'[shared] ',0
 s_sh_users      db '  users',0
@@ -69,6 +103,10 @@ s_sh_commit     db '  commit (MB)',0
 s_sh_peakws     db '  peak working set (MB)',0
 s_sh_kern_cyc   db '  kernel cycles',0
 s_sh_ns_user    db '  ns per user (kernel only)',0
+s_sh_diag_thr   db '  diag: threads that ran',0
+s_sh_diag_tsk   db '  diag: tasks done',0
+s_sh_diag_bus   db '  diag: busy tsc sum',0
+s_sh_diag_bfail db '  diag: affinity failures',0
 
 
 section '.text' code readable executable
@@ -210,25 +248,57 @@ v_shared_run:
         ; arr.vy needs 8 words, so charging 512 KB per user would be
         ; 64x waste and would dominate the 0.5 GB budget.
         mov     rbx, [g_hl_word]
-        add     rbx, 512
+        add     rbx, 64                 ; 余量：程序变量 + 少量临时槽
         shl     rbx, 3
         add     rbx, 4095
         and     rbx, -4096
         mov     [g_sh_memsz], rbx
         mov     rcx, r12
         imul    rcx, rbx
+        ; 必须用 v_alloc（MEM_COMMIT）。试过 MEM_RESERVE 让内核按需提交，
+        ; 结果写第一页就异常卡死：内核不做异常处理，缺页没法兜底。
         call    v_alloc
         test    rax, rax
         jz      .bad
         mov     [g_sh_membuf], rax
+        ; 提交后主动清零一次，放在计时窗口之外。
+        ; 512KB x N 的 memset 落在内存带宽上，塞进计时窗口会把
+        ; 「每用户耗时」虚高一大截。Windows 的 MEM_COMMIT 虽然保证
+        ; 零页，但同一块虚拟地址复用时会留下上一次的数据，所以
+        ; 这里必须显式清，只是别放在会计时的那段里。
+        mov     rdi, rax
+        mov     rcx, r12
+        imul    rcx, rbx
+        shr     rcx, 3
+        xor     eax, eax
+        rep stosq
         mov     qword [g_sh_kind], 13
 
         ; ---- 计时：N 个用户各跑一遍同一个内核 ----
+        ; g_sh_u 必须在这里归零。它从不清零的话，第一次跑完就永久停在
+        ; N，之后每次运行一个用户都不跑——看起来「wall 不随用户数增长」，
+        ; 实际是根本没算，结果只是沿用了上次的值。
+        mov     qword [g_sh_u], 0
         mov     qword [g_sh_kind], 2
         mov     r12, [g_sh_n]
         call    v_tsc
         mov     [g_sh_t0], rax
 
+        ; ---- 并行 / 串行分发 ----
+        ; 每个用户拥有独立的槽区、输出区和 scratch，内核只用 rcx/rdx/r8
+        ; 三个入参拿这三块基址，所以 N 个用户互不写对方的任何字节。
+        ; 于是「一个用户一个任务」天然可并行：先按线程数把 1..N-1 分掉，
+        ; 主线程自己也抢一个，谁先抢到谁跑（work stealing 的最简形态）。
+        ; --ser 必须在这里拦住：此前它只被命令行解析存进 g_sh_force_ser，
+        ; 分发处根本不看这个变量，于是「串行对照」实际是并行在跑，
+        ; A/B 两栏数据完全同源——这就是并行「永远是 1.0x」的第二个假象。
+        cmp     qword [g_sh_force_ser], 0
+        jne     .serial
+        cmp     qword [g_sh_par], 1
+        jbe     .serial
+        call    v_sh_dispatch
+        jmp     .udone
+.serial:
         xor     r13, r13                ; 用户号
         mov     qword [g_sh_kind], 3
 .uloop:
@@ -303,6 +373,19 @@ v_shared_run:
         mov     [g_sh_t1], rax
         sub     rax, [g_sh_t0]
         mov     [g_sh_cyc], rax
+        ; ---- 并行诊断 ----
+        lea     rcx, [s_sh_diag_thr]
+        mov     rdx, [g_sh_diag_threads]
+        call    v_kv
+        lea     rcx, [s_sh_diag_tsk]
+        mov     rdx, [g_sh_diag_tasks]
+        call    v_kv
+        lea     rcx, [s_sh_diag_bus]
+        mov     rdx, [g_sh_diag_busy]
+        call    v_kv
+        lea     rcx, [s_sh_diag_bfail]
+        mov     rdx, [g_sh_diag_bindfail]
+        call    v_kv
         mov     r12, [g_sh_n]
 
         ; ---- 报时间 ----
@@ -414,6 +497,456 @@ v_shared_run:
 
 
 ;---------------------------------------------------------------------
+;  跑一个用户（worker 与串行路径共用）
+;  in: r13 = 用户号
+;---------------------------------------------------------------------
+v_sh_one_user:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x48
+        ; 用户号、槽区基址、输出基址、scratch 基址一律留在这条线程自己的
+        ; 栈帧里。第一版把它们放在 g_sh_cur_* 三个全局，N 条线程互相覆盖：
+        ; 一致性校验报 user[0] output: 0 就是这么暴露的。内核是不守 ABI 的
+        ; 生成代码，会把所有通用寄存器写坏，所以只能落栈。
+        mov     [rsp+0x20], r13         ; 用户号
+
+        mov     rax, r13
+        imul    rax, SH_USER_SLOTS*8
+        add     rax, [g_sh_slotbuf]
+        mov     [rsp+0x28], rax         ; slots
+        mov     rdi, rax
+        mov     ecx, SH_USER_SLOTS
+        xor     eax, eax
+        rep stosq
+
+        mov     rax, r13
+        imul    rax, SH_USER_OUTB
+        add     rax, [g_sh_outbuf]
+        mov     [rsp+0x30], rax         ; out
+
+        mov     rax, r13
+        imul    rax, [g_sh_memsz]
+        add     rax, [g_sh_membuf]
+        mov     [rsp+0x38], rax         ; mem
+        ; 只清程序真正用到的那几个字。原来给每用户预留 512 字余量并整块
+        ; 清零，8 用户就是 8 x 4KB x 2 次写，白占内存带宽——而这正是
+        ; README 里记过的「8 核撞带宽墙」。程序用多少清多少。
+        mov     rdi, rax
+        mov     rcx, [g_hl_word]
+        add     rcx, 16
+        xor     eax, eax
+        rep stosq
+
+        cmp     qword [g_sh_kernel], 0
+        je      .iu
+        mov     rcx, [rsp+0x28]
+        mov     rdx, [rsp+0x30]
+        mov     r8, [rsp+0x38]
+        call    qword [g_sh_kernel]
+        jmp     .st
+.iu:    mov     rbx, [rsp+0x28]
+        mov     [g_ctx], rbx
+        mov     rcx, [g_sh_entry]
+        mov     rdx, 2000000000
+        mov     r8, rbx
+        call    v_walk
+.st:
+        mov     r13, [rsp+0x20]
+        mov     rbp, [rsp+0x30]
+        mov     rax, r13
+        shl     rax, 3
+        add     rax, [g_sh_results]
+        mov     rdx, [rbp]
+        mov     [rax], rdx
+
+        add     rsp, 0x48
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        ret
+
+; rcx = 线程参数（未用）
+; 常驻 worker：起来后自旋等 g_sh_pool_gen 变化，一代干一轮。
+; 每轮从 g_sh_thridx 原子抢用户号，抢光为止（最简 work stealing）。
+v_sh_worker:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x38
+        mov     qword [rsp+0x20], 0     ; 上次见过的代计数
+        ; 代计数必须落栈，不能放 r15：下面的 v_sh_one_user 会调用 JIT 内核，
+        ; 那是不守 ABI 的生成代码，把所有通用寄存器写坏。r15 被覆盖后
+        ; worker 立刻认为「代变了」又跑一轮，用户号还是垃圾值，直接越界崩。
+.wait:
+        mov     rax, [g_sh_pool_gen]
+        cmp     rax, [rsp+0x20]
+        jne     .round
+        cmp     qword [g_sh_pool_quit], 0
+        jne     .exit
+        pause
+        jmp     .wait
+.round:
+        mov     [rsp+0x20], rax
+        call    v_tsc
+        mov     [rsp+0x28], rax
+        mov     qword [rsp+0x30], 0     ; 本线程干的活数（同样不能放寄存器）
+.w:     mov     rax, 1
+        lock xadd [g_sh_thridx], rax
+        cmp     rax, [g_sh_n]
+        jae     .done
+        mov     r13, rax
+        call    v_sh_one_user
+        inc     qword [rsp+0x30]
+        jmp     .w
+.done:  call    v_tsc
+        mov     rcx, rax
+        sub     rcx, [rsp+0x28]
+        lock inc qword [g_sh_diag_threads]
+        mov     rax, [rsp+0x30]
+        lock add [g_sh_diag_tasks], rax
+        lock add [g_sh_diag_busy], rcx
+        lock inc qword [g_sh_pool_done]
+        jmp     .wait
+.exit:  add     rsp, 0x38
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        xor     eax, eax
+        ret
+
+;---------------------------------------------------------------------
+;  建一次池：k 条线程，绑大核 0..k-1
+;---------------------------------------------------------------------
+;---------------------------------------------------------------------
+;  按 EfficiencyClass 降序排物理核（简单选择排序，最多 16 项）
+;---------------------------------------------------------------------
+v_sh_sort_cores:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        mov     r12, rcx
+        xor     rbx, rbx
+.o:     cmp     rbx, r12
+        jae     .od
+        mov     rbp, rbx                ; 最大值位置
+        lea     r13, [rbx+1]
+.i:     cmp     r13, r12
+        jae     .id
+        mov     rax, [g_sh_peff+r13*8]
+        cmp     rax, [g_sh_peff+rbp*8]
+        jbe     .in
+        mov     rbp, r13
+.in:    inc     r13
+        jmp     .i
+.id:    cmp     rbp, rbx
+        je      .iswap
+        mov     rax, [g_sh_peff+rbx*8]
+        mov     rcx, [g_sh_peff+rbp*8]
+        mov     [g_sh_peff+rbx*8], rcx
+        mov     [g_sh_peff+rbp*8], rax
+        mov     rax, [g_sh_pcore+rbx*8]
+        mov     rcx, [g_sh_pcore+rbp*8]
+        mov     [g_sh_pcore+rbx*8], rcx
+        mov     [g_sh_pcore+rbp*8], rax
+.iswap: inc     rbx
+        jmp     .o
+.od:    pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  探测物理核拓扑：GetLogicalProcessorInformationEx(RelationProcessorCore)
+;  结构：DWORD Relationship(0) DWORD Size(4) BYTE Flags(8) BYTE EffClass(9)
+;        WORD GroupCount(30) 随后每 group 一个 ULONG_PTR 掩码(32)
+;  跳过 SMT 兄弟（Flags 的 bit0 = 1 表示这是超线程对里的一个）。
+;---------------------------------------------------------------------
+v_sh_detect_cores:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x40
+
+        mov     qword [g_sh_npcores], 0
+        mov     qword [rsp+0x20], 0     ; 需要的缓冲长度
+        mov     ecx, 0                  ; RelationProcessorCore
+        xor     edx, edx
+        lea     r8, [rsp+0x20]
+        call    [k_GetLogicalProcessorInformationEx]
+        mov     rax, [rsp+0x20]
+        test    rax, rax
+        jz      .fallback
+        add     rax, 4096
+        mov     rcx, rax
+        call    v_alloc
+        test    rax, rax
+        jz      .fallback
+        mov     rbx, rax                ; 缓冲基址
+        mov     rcx, 0
+        mov     rdx, rbx
+        lea     r8, [rsp+0x20]
+        call    [k_GetLogicalProcessorInformationEx]
+        test    rax, rax
+        jz      .fallback
+
+        mov     r12, rbx                ; 游标
+        mov     r13, rbx
+        add     r13, [rsp+0x20]         ; 末尾
+        xor     r14, r14                ; 已收录物理核数
+.loop:  cmp     r12, r13
+        jae     .done
+        mov     eax, dword [r12+4]      ; Size
+        test    eax, eax
+        jz      .done
+        ; Flags 的 bit0 = SMT 兄弟位；有它就说明该核还有别的逻辑 CPU，
+        ; 这里仍然收录（每个核只收一个逻辑号），但优先挑没被占的。
+        mov     rcx, r14
+        cmp     rcx, 16
+        jae     .next
+        mov     rdx, [r12+32]           ; group 0 的处理器掩码
+        ; 取掩码里最低的那一位作为该物理核的代表逻辑 CPU
+        bsf     rax, rdx
+        mov     [g_sh_pcore+rcx*8], rax
+        ; EffClass：P 核 > E 核。系统返回顺序不保证大核在前，
+        ; 记下来用于「只用大核」的对照。
+        movzx   edx, byte [r12+9]
+        mov     [g_sh_peff+rcx*8], rdx
+        inc     r14
+.next:  mov     eax, dword [r12+4]
+        add     r12, rax
+        jmp     .loop
+.done:
+        mov     [g_sh_npcores], r14
+        ; 缓冲不还：量小，留着省得再算一次
+        jmp     .out
+.fallback:
+        ; 探不到就退化成「逻辑 CPU i」，至少不比现在差
+        xor     rcx, rcx
+.fb:    cmp     rcx, 16
+        jae     .fbd
+        mov     [g_sh_pcore+rcx*8], rcx
+        inc     rcx
+        jmp     .fb
+.fbd:   mov     qword [g_sh_npcores], 1
+.out:   add     rsp, 0x40
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        ret
+
+v_sh_pool_init:
+        push    rbx
+        push    r12
+        sub     rsp, 0x30
+        mov     qword [g_sh_pool_done], 0
+        mov     qword [g_sh_pool_gen], 0
+        mov     qword [g_sh_pool_quit], 0
+        ; 先探拓扑，再决定每条线程绑哪个逻辑 CPU
+        cmp     qword [g_sh_npcores], 0
+        jne     .havetopo
+        call    v_sh_detect_cores
+.havetopo:
+        ; 按 EfficiencyClass 降序排：P 核排前面。这样线程 0..3 落在 P 核，
+        ; -ponly 时只取前 4 个，剩下的自然是 E 核。
+        mov     rcx, [g_sh_npcores]
+        call    v_sh_sort_cores
+
+        mov     r12, [g_sh_par]
+        ; 线程数不超过物理核数，超了就是自己跟自己抢
+        mov     rax, [g_sh_npcores]
+        test    rax, rax
+        jz      .capdone
+        cmp     r12, rax
+        jbe     .capchk
+        mov     r12, rax
+.capchk:
+        cmp     qword [g_sh_ponly], 0
+        je      .capdone
+        ; 只要 P 核：EffClass 最大的那一档有几颗就用几颗
+        mov     rax, [g_sh_peff]
+        xor     rcx, rcx
+.pn:    cmp     rcx, [g_sh_npcores]
+        jae     .pnd
+        cmp     [g_sh_peff+rcx*8], rax
+        jne     .pnd
+        inc     rcx
+        jmp     .pn
+.pnd:   cmp     r12, rcx
+        jbe     .capdone
+        mov     r12, rcx
+.capdone:
+        mov     [g_sh_pool_n], r12
+        xor     rbx, rbx
+.sp:    cmp     rbx, r12
+        jae     .spd
+        xor     ecx, ecx
+        xor     edx, edx
+        lea     r8, [v_sh_worker]
+        xor     r9, r9
+        mov     qword [rsp+0x20], 0
+        mov     qword [rsp+0x28], 0     ; lpThreadId：CreateThread 会往里写，
+                                        ; 栈上没给这 8 字节就是访问违例
+        call    [k_CreateThread]
+        test    rax, rax
+        jz      .spn
+        mov     [g_sh_thr+rbx*8], rax
+        ; 句柄必须从内存重读：CreateThread 的返回值在 rax 里，而中间
+        ; 几条 mov 已经覆盖过 rax，直接 mov rcx,rax 绑的是垃圾，
+        ; SetThreadAffinityMask 静默失败 —— 8 条线程全挤一核。
+        cmp     qword [g_sh_nobind], 0
+        jne     .bindok
+        ; 绑到「第 rbx 个物理核」的代表逻辑 CPU，而不是逻辑 CPU rbx
+        mov     rdx, rbx
+        cmp     rdx, [g_sh_npcores]
+        jb      .haveidx
+        mov     rdx, 0
+.haveidx:
+        mov     rcx, rdx
+        shl     rcx, 3
+        mov     rdx, [g_sh_pcore+rcx]
+        mov     rcx, rdx
+        mov     rdx, 1
+        shl     rdx, cl
+        mov     rcx, [g_sh_thr+rbx*8]
+        call    [k_SetThreadAffinityMask]
+        test    rax, rax
+        jnz     .bindok
+        lock inc qword [g_sh_diag_bindfail]
+.bindok:
+        inc     qword [g_sh_spawned]
+.spn:   inc     rbx
+        jmp     .sp
+.spd:   mov     qword [g_sh_pool_ready], 1
+        add     rsp, 0x30
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  派发一轮：重置统计，代计数 +1 唤醒池，等 done == n
+;---------------------------------------------------------------------
+v_sh_dispatch:
+        push    rbx
+        sub     rsp, 0x20
+        cmp     qword [g_sh_pool_ready], 0
+        jne     .ready
+        call    v_sh_pool_init
+.ready:
+        mov     qword [g_sh_thridx], 0
+        mov     qword [g_sh_diag_threads], 0
+        mov     qword [g_sh_diag_tasks], 0
+        mov     qword [g_sh_diag_busy], 0
+        mov     qword [g_sh_pool_done], 0
+        lock inc qword [g_sh_pool_gen]   ; 开跑信号
+        mov     rbx, [g_sh_pool_n]
+.wt:    cmp     qword [g_sh_pool_done], rbx
+        jae     .done
+        pause
+        jmp     .wt
+.done:  add     rsp, 0x20
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  旧路径：每轮现起线程（保留给 -nobind 对照与调试）
+;---------------------------------------------------------------------
+v_sh_parallel:
+        push    rbx
+        push    r12
+        push    r13
+        sub     rsp, 0x30
+
+        mov     qword [g_sh_thridx], 0
+        mov     qword [g_sh_diag_threads], 0
+        mov     qword [g_sh_diag_tasks], 0
+        mov     qword [g_sh_diag_busy], 0
+        mov     qword [g_sh_spawned], 0
+
+        mov     r12, [g_sh_par]         ; 想要的线程数 = worker 数
+        mov     rbx, 0                  ; 主线程专职等待，不占 worker 名额
+.sp:    cmp     rbx, r12
+        jae     .spd
+        xor     ecx, ecx
+        xor     edx, edx
+        lea     r8, [v_sh_worker]
+        xor     r9, r9
+        mov     qword [rsp+0x20], 0
+        mov     qword [rsp+0x28], 0
+        call    [k_CreateThread]
+        test    rax, rax
+        jz      .spn
+        mov     [g_sh_thr+rbx*8], rax
+        ; 绑核：线程 i 绑到大核 i。
+        ; 这台机器是混合架构（Core 5 205H：8 P-core + 4 E-core），
+        ; 实测 CPU 8..11 跑同一个循环要 220 ms，CPU 0..7 只要 122 ms，
+        ; 小核慢 1.87 倍。绑到小核的 worker 就成了木桶最短板。
+        ;
+        ; 句柄必须从内存重读：CreateThread 的返回值在 rax 里，而上面
+        ; 那几条 mov 已经把 rax 覆盖过两次，直接 mov rcx,rax 拿到的是
+        ; 被覆盖后的值，SetThreadAffinityMask 静默失败 —— 于是 8 条
+        ; 线程全挤在一个核上，加速比永远是 1.0x（诊断里 threads=8、
+        ; busy 之和却是墙钟的 5 倍，正是「都排在一个核上等」的形状）。
+        mov     rcx, rbx
+        mov     rdx, 1
+        shl     rdx, cl
+        cmp     qword [g_sh_nobind], 0
+        jne     .bindok
+        mov     rcx, [g_sh_thr+rbx*8]
+        call    [k_SetThreadAffinityMask]
+        test    rax, rax
+        jnz     .bindok
+        lock inc qword [g_sh_diag_bindfail]
+.bindok:
+        inc     qword [g_sh_spawned]
+.spn:   inc     rbx
+        jmp     .sp
+
+.spd:   ; 主线程专职等待，不再抢任务。
+        ; 原来主线程也进 v_sh_worker 抢号，但它被进程亲和性按在某个核上，
+        ; 与绑到同一核的 worker 互抢，两边的活都变慢。
+        cmp     qword [g_sh_mainwork], 0
+        je      .nowork
+        call    v_sh_worker
+.nowork:
+        ; 等所有 worker
+        xor     r12, r12
+.wt:    cmp     r12, [g_sh_spawned]
+        jae     .wtd
+        mov     rcx, [g_sh_thr+r12*8]
+        mov     edx, -1
+        call    [k_WaitForSingleObject]
+        mov     rcx, [g_sh_thr+r12*8]
+        call    [k_CloseHandle]
+        inc     r12
+        jmp     .wt
+.wtd:   add     rsp, 0x30
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
 ;  解析 -shared=N
 ;---------------------------------------------------------------------
 v_shared_parse:
@@ -462,6 +995,12 @@ v_shared_parse:
 .store:
         mov     [g_shared_users], rbx
         mov     qword [g_shared], 1
+        ; 并行线程数：默认等于用户数（上限 8，再多就撞内存带宽了）
+        mov     rax, rbx
+        cmp     rax, 8
+        jbe     .pok
+        mov     eax, 8
+.pok:   mov     [g_sh_par], rax
         add     rsp, 0x28
         pop     rbx
         pop     rsi

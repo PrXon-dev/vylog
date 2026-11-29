@@ -800,22 +800,44 @@ v_cmdline:
         je      .fastarg
         jmp     .file
 .nf0:
+        ; -p 与 -n 都有多个同首字母的参数，必须看第二个字符，
+        ; 否则 -ponly 被 -patch 抢走、-nobind 被 -nocomp 抢走（都静默失效）。
+        ; rsi 指向 '-'，所以第 2 个字母在 rsi+2
         cmp     al, 'p'
-        je      .patch
+        jne     .ntest
+        mov     al, byte [rsi+2]
+        cmp     al, 'o'                ; -ponly：只用 P 核
+        je      .ponly
+        jmp     .patch
+.ntest:
+        cmp     al, 'n'
+        jne     .l1
+        mov     al, byte [rsi+2]
+        cmp     al, 'o'
+        jne     .nocomp
+        mov     al, byte [rsi+3]
+        cmp     al, 'b'                ; -nobind：不绑核（对照）
+        je      .nobind
+        jmp     .nocomp                ; -nocomp：只快速编译
+.l1:
         cmp     al, 'l'                ; -lowmem：输入/输出/历史按需提交
         je      .lowmem
-        cmp     al, 'n'                ; -nocomp：只快速编译，长路径走解释器
-        je      .nocomp
         cmp     al, 'a'                ; -aot=产物名：全量编译
         je      .aotarg
         cmp     al, 'f'                ; -fast：显式快速编译（默认）
         je      .fastarg
         cmp     al, 's'                ; -shared=N：多用户共用一个进程
         je      .shared
+        cmp     al, '-'                ; --ser：强制串行（A/B 对照）
+        je      .serarg
         cmp     al, 'h'                ; -hotoff：关掉生成区热特化
         je      .hotoff
         cmp     al, 'd'                ; -dumpcode：把生成的原生码写 .jxcode
         je      .dumpcode
+        cmp     al, 'b'                ; -bench=N：内核在进程内重复跑 N 次
+        je      .bencharg
+        cmp     al, 'o'                ; -ofs=N：JIT 代码基址固定偏移（布局 A/B）
+        je      .padarg
         jmp     .skiparg
 .lowmem: mov    qword [g_lowmem], 1
         jmp     .skiparg
@@ -825,6 +847,33 @@ v_cmdline:
         jmp     .skiparg
 .dumpcode: mov qword [g_dumpcode], 1
         jmp     .skiparg
+.bencharg:
+        ; "-bench=" 后面跟十进制轮数
+        lea     rcx, [rsi+7]
+        xor     eax, eax
+.bd:    movzx   edx, byte [rcx]
+        sub     edx, '0'
+        cmp     edx, 9
+        ja      .bde
+        imul    rax, rax, 10
+        add     rax, rdx
+        inc     rcx
+        jmp     .bd
+.bde:   mov     [g_bench_n], rax
+        jmp     .skiparg
+.padarg:
+        lea     rcx, [rsi+5]
+        xor     eax, eax
+.pd:    movzx   edx, byte [rcx]
+        sub     edx, '0'
+        cmp     edx, 9
+        ja      .pde
+        imul    rax, rax, 10
+        add     rax, rdx
+        inc     rcx
+        jmp     .pd
+.pde:   mov     [g_jit_pad], rax
+        jmp     .skiparg
 .aotarg:; 已由 v_aot_parse 处理。标志不占参数位，所以 r12 回退一格
         dec     r12
         jmp     .skiparg
@@ -833,6 +882,12 @@ v_cmdline:
         jmp     .skiparg
 .shared: lea    rcx, [rsi+9]           ; 跳过 "-shared="
         call    v_shared_parse
+        jmp     .skiparg
+.serarg: mov    qword [g_sh_force_ser], 1
+        jmp     .skiparg
+.nobind: mov    qword [g_sh_nobind], 1
+        jmp     .skiparg
+.ponly: mov     qword [g_sh_ponly], 1
         jmp     .skiparg
 .patch: mov     qword [g_state+G_FLAG], 1
         add     rsi, 2
