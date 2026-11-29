@@ -654,6 +654,9 @@ v_phase_shards:
         mov     rax, SCRATCH_W
         dec     rax
         mov     [rbx+TC_MEMM], rax
+        mov     rax, SCRATCH_W*8
+        dec     rax
+        mov     [rbx+TC_BMEMM], rax
 
         ; 私有输入窗口
         mov     rax, r12

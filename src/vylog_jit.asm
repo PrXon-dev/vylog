@@ -1065,7 +1065,42 @@ jx_maskrcx:
         mov     r8d, 0xE1
         call    je_b
         mov     r8d, SCRATCH_W-1
+        jmp     je_d
+
+; and ecx, SCRATCH_W*8-1 —— u8 数组的字节视图掩码
+; 同一块 scratch 按字节索引，所以掩码是 word 掩码的 8 倍。
+jx_bmaskrcx:
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xE1
+        call    je_b
+        mov     r8d, SCRATCH_W*8-1
         jmp    je_d
+
+; movzx eax, byte [r14+rcx]   （41 0F B6 04 0E）
+; 零扩展到 rax：u8 语义是无符号字节，回写时用 mov [..], al 截断即可。
+jx_bmemload:
+        mov     r8d, 0x41
+        call    je_b
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0xB6
+        call    je_b
+        mov     r8d, 0x04
+        call    je_b
+        mov     r8d, 0x0E
+        jmp    je_b
+
+; mov [r14+rcx], al   （41 88 04 0E）
+jx_bmemstore:
+        mov     r8d, 0x41
+        call    je_b
+        mov     r8d, 0x88
+        call    je_b
+        mov     r8d, 0x04
+        call    je_b
+        mov     r8d, 0x0E
+        jmp    je_b
 
 ; mov rax, [r14+rcx*8]   （49 8B 04 CE）
 jx_memload:
@@ -1353,6 +1388,14 @@ v_jit_compile:
         je      .c_ldax
         cmp     rax, OP_STAX
         je      .c_stax
+        cmp     rax, OP_LDB
+        je      .c_ldb
+        cmp     rax, OP_STB
+        je      .c_stb
+        cmp     rax, OP_LDBI
+        je      .c_ldbi
+        cmp     rax, OP_STBI
+        je      .c_stbi
         cmp     rax, OP_DIV
         je      .c_div
         cmp     rax, OP_MOD
@@ -2174,6 +2217,141 @@ v_jit_compile:
         call    je_b
 .stax_go:
         call    jx_memstore             ; mov [r14+rcx*8], rax
+        jmp     .plain
+
+;----------------- ldb A, (base<<32|idx) : A = byte[base*8 + Ridx]
+;
+; 地址 = base*8 + Ridx。base 是编译期常量（word 号），先左移 3 位
+; 编成字节偏移，再叠加。其余与 ldax 完全同构，只是末尾用
+; movzx 取一个字节、掩码换成字节视图。
+.c_ldb:
+        mov     rax, [r14+C_B]
+        mov     rcx, rax
+        shr     rcx, 32
+        shl     rcx, 3                  ; word 号 -> 字节偏移
+        and     eax, 0FFFFh
+        mov     [g_jit_sb], rcx
+        mov     rcx, rax
+        mov     r9, 1
+        call    jx_gslot                ; mov rcx, Ridx
+        cmp     qword [g_jit_sb], 0
+        je      .ldb_mask
+        mov     r8d, 0x48               ; add rcx, base*8
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, dword [g_jit_sb]
+        call    je_d
+.ldb_mask:
+        call    jx_bmaskrcx
+        call    jx_bmemload
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
+;----------------- stb A, (base<<32|idx) : byte[base*8 + Ridx] = A
+.c_stb:
+        ; 先取源值再算地址：jx_gslot 算地址时用 rcx，会毁掉源。
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot
+        mov     r11, 0
+        test    rax, rax
+        jz      .stb_sv
+        mov     r11, rdx
+.stb_sv:
+        mov     [g_jit_stax_v], r11
+        mov     rax, [r14+C_B]
+        mov     rcx, rax
+        shr     rcx, 32
+        shl     rcx, 3
+        and     eax, 0FFFFh
+        mov     [g_jit_sb], rcx
+        mov     rcx, rax
+        mov     r9, 1
+        call    jx_gslot
+        cmp     qword [g_jit_sb], 0
+        je      .stb_mask
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, dword [g_jit_sb]
+        call    je_d
+.stb_mask:
+        call    jx_bmaskrcx
+        ; 源值搬回 rax（jx_bmemstore 的源固定是 al）
+        mov     r11, [g_jit_stax_v]
+        test    r11, r11
+        jz      .stb_go
+        mov     r8d, r11d
+        shr     r8d, 3
+        and     r8d, 1
+        or      r8d, 0x48
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xC0
+        mov     eax, r11d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+.stb_go:
+        call    jx_bmemstore
+        jmp     .plain
+
+;----------------- ldbi A, base, imm : A = byte[base*8 + imm]
+; 下标是编译期常量（在 C_TTRUE 位）。地址整段编译期可算，直接发
+; movzx eax, byte [r14+disp32] 的等价形状：先 ecx = base*8+imm，
+; 再掩码（常量下标也走掩码，保持与解释器逐位一致）。
+.c_ldbi:
+        mov     rcx, [r14+C_B]
+        shl     rcx, 3
+        add     rcx, [r14+C_TTRUE]
+        and     rcx, SCRATCH_W*8-1
+        call    jx_ecx_imm              ; mov ecx, imm32
+        call    jx_bmemload
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
+;----------------- stbi A, base, imm : byte[base*8 + imm] = A
+.c_stbi:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     r11, 0
+        test    rax, rax
+        jz      .stbi_sv
+        mov     r11, rdx
+.stbi_sv:
+        mov     rcx, [r14+C_B]
+        shl     rcx, 3
+        add     rcx, [r14+C_TTRUE]
+        and     rcx, SCRATCH_W*8-1
+        call    jx_ecx_imm
+        test    r11, r11
+        jz      .stbi_go
+        mov     r8d, r11d
+        shr     r8d, 3
+        and     r8d, 1
+        or      r8d, 0x48
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xC0
+        mov     eax, r11d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+.stbi_go:
+        call    jx_bmemstore
         jmp     .plain
 
 ;----------------- div A, B : A = A / B（除 0 得 0）
@@ -3256,6 +3434,13 @@ v_jit_dce:
         je      .iw_y
         cmp     rax, OP_MADDI
         je      .iw_y
+        ; 字节数组：ldb / ldbi 写 A 位；stb / stbi 不写 A（A 是被存的值）。
+        ; 漏掉 ldb 会把它的结果当成「无写入者」，进而消掉前一条 ldi——
+        ; 表现为 print a[i] 恒输出循环上界，而 print a[0] 正确。
+        cmp     rax, OP_LDB
+        je      .iw_y
+        cmp     rax, OP_LDBI
+        je      .iw_y
         xor     eax, eax
         ret
 .iw_y:  mov     eax, 1
@@ -3326,6 +3511,12 @@ v_jit_dce:
         cmp     rax, OP_STAX
         je      .ra_y
         cmp     rax, OP_STW
+        je      .ra_y
+        ; 字节数组的写：A 位是被存的值，算读。漏掉会让前一条 ldi 被
+        ; DCE 删掉，表现为 `a[i] = 7` 之后读回 0。
+        cmp     rax, OP_STB
+        je      .ra_y
+        cmp     rax, OP_STBI
         je      .ra_y
         cmp     rax, OP_LDIW
         je      .ra_y

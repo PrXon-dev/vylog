@@ -57,7 +57,11 @@ MAX_SRC     = 1 SHL 20
 MAX_STEPS   = 1 SHL 24
 MAX_HIST    = 1 SHL 20      ; per-thread; 16 MB each, 8 threads = 128 MB
 MAX_CHUNK   = 1 SHL 20
-SCRATCH_W   = 1 SHL 16      ; 64K words of program-visible scratch memory per core      ; read-back chunk for the snapshot verification
+SCRATCH_W   = 1 SHL 20      ; 1M words (8 MB) of program-visible memory per core.
+                            ; 原来是 64K 字（512 KB），装不下 nsieve 这类
+                            ; 「一百万个 flag」的算法。地址空间按 8 核
+                            ; 整块 reserve，物理页仍按核提交——单核程序
+                            ; 只为自己的 8 MB 付钱。
 JX_CSIZE    = 208           ; .jxstate: 80-byte header + 16 slots
 
 OP_NOP      = 0
@@ -95,7 +99,14 @@ OP_MODI     = 30
 OP_EMIT     = 31            ; 追加一格：A=槽(操作码) B=槽(A值) TTRUE=槽(B值) TFALSE=槽(收新格号)
 OP_PATCH    = 32            ; 改一格的一个字段：A=槽(格号) B=槽(字段0..7) TTRUE=槽(新值)
 OP_JMPI     = 33            ; 跳到 A 槽里放着的格号（不是内存地址）
-OP_COUNT    = 34
+; ---- 字节数组（u8）：每元素 1 字节，内存流量是 64 位数组的 1/8 ----
+; 基址仍是 scratch 的 word 号，元素地址 = base*8 + 字节下标。
+; 与 64 位数组共用同一块 scratch 和同一个分配游标，不额外占内存。
+OP_LDB      = 34            ; A=目标寄存器 B=(基址<<32)|下标寄存器 -> A = byte[base*8+idx]
+OP_STB      = 35            ; A=值寄存器   B=(基址<<32)|下标寄存器 -> byte[base*8+idx] = A
+OP_LDBI     = 36            ; A=目标寄存器 B=基址  TTRUE=下标 -> A = byte[base*8+imm]
+OP_STBI     = 37            ; A=值寄存器   B=基址  TTRUE=下标 -> byte[base*8+imm] = A
+OP_COUNT    = 38
 
 GEN_MAX     = 4096          ; 运行期最多能长出多少格（防止把表撑爆）
 JIT_HOT     = 1000          ; 同一 jmpi 目标跳进来多少次后尝试特化那段生成区
@@ -185,7 +196,8 @@ TC_JTGT    = 208   ; 待编译区间的末尾（不含）
 TC_JEND    = 216   ; 待编译区间的起点（循环头）
 TC_RESUME  = 224   ; 恢复解释时的起始格
 TC_RESST   = 232   ; 恢复解释时已走过的步数
-TC_SIZE     = 240
+TC_BMEMM   = 240   ; 字节视图掩码 = SCRATCH_W*8-1（u8 数组用）
+TC_SIZE     = 248
 
 ; 标签记录
 L_NAME      = 0

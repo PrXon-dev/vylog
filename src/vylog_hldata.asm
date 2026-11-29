@@ -34,6 +34,8 @@ g_hl_cea        dq 0            ; 条件格的 A
 g_hl_ceb        dq 0            ; 条件格的 B
 g_hl_flip       dq 0            ; 1 = 交换真/假落点（<= >=）
 g_hl_chain      dq 0            ; 1 = 后面还有 && / || 
+g_hl_dbg3       dq 0
+g_hl_dbg4       dq 0
 g_hl_ltop       dq 0
 g_hl_lsp        dq 0
 g_hl_tname      dq 0
@@ -81,7 +83,11 @@ s_vf_b          db '  B=',0
 g_hl_syms       dq HL_MAXSYM*6 dup(?)
 g_hl_fix        dq HL_MAXFIX*3 dup(?)
 g_hl_ltgt       dq HL_MAXLABEL dup(?)
-g_hl_ls         dq HL_MAXDEPTH*5 dup(?)
+; 每个块一条记录，长度必须是 LS_SZ/8 = 9 个 qword。
+; 早先写的是 *5（对应 LS_SZ=40 的旧结构），LS_SZ 扩到 72 之后没跟着改，
+; 结果 LS_NSYM / LS_NREG 落到下一条记录的 LS_TOP/LS_BT 上——
+; 表现为「块作用域根本不回滚」。
+g_hl_ls         dq HL_MAXDEPTH*9 dup(?)
 
 ; 操作码名（转储用）
 s_k_stop  db '  stop reason',0
@@ -95,6 +101,7 @@ op_names:
         dq o_stax, o_div, o_madd, o_maddi
         dq o_muli, o_mod, o_modi
         dq o_emit, o_patch, o_jmpi
+        dq o_ldb, o_stb, o_ldbi, o_stbi
 
 o_nop   db 'nop',0
 o_ldi   db 'ldi',0
@@ -130,6 +137,10 @@ o_modi  db 'modi',0
 o_emit  db 'emit',0
 o_patch db 'patch',0
 o_jmpi  db 'jmpi',0
+o_ldb   db 'ldb',0
+o_stb   db 'stb',0
+o_ldbi  db 'ldbi',0
+o_stbi  db 'stbi',0
 
 ; 编译错误信息
 hl_msgs:

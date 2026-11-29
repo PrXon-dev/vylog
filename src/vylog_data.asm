@@ -41,6 +41,10 @@ op_table:
         dq      h_emit
         dq      h_patch
         dq      h_jmpi
+        dq      h_ldb
+        dq      h_stb
+        dq      h_ldbi
+        dq      h_stbi
 
 g_state         dq 128 dup(?)
 g_ctx           dq 0

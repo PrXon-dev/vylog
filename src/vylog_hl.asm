@@ -29,6 +29,7 @@ HL_SIZE     = 40
 KIND_SCALAR = 1
 KIND_ARRAY  = 2
 KIND_REG    = 3              ; 常驻寄存器：名字直接就是 r0..r9 之一
+KIND_U8     = 4              ; 字节数组：每元素 1 字节，走 ldb/stb
 
 NREG        = 6              ; 可分配给变量的寄存器数 r0..r5
 ;
@@ -44,7 +45,7 @@ FX_CELL     = 0
 FX_FIELD    = 8
 FX_LABEL    = 16
 
-LS_SZ       = 56
+LS_SZ       = 72
 LS_TOP      = 0
 LS_BT       = 8
 LS_BF       = 16
@@ -52,6 +53,8 @@ LS_OBT      = 24
 LS_OBF      = 32
 LS_BRK      = 40            ; break 出口标签（0 = 当前不在循环里）
 LS_CNT      = 48            ; continue 入口标签
+LS_NSYM     = 56            ; 进块时的符号表长度（出块回滚）
+LS_NREG     = 64            ; 进块时的寄存器分配数（出块回收）
 
 HL_MAXSYM   = 256
 HL_MAXFIX   = 2048
@@ -105,13 +108,24 @@ hl_ws:
         inc     rsi
         jmp     .l
 .cm:    inc     rsi
-        movzx   eax, byte [rsi]
+.cm2:   movzx   eax, byte [rsi]
         test    al, al
         jz      .d
         cmp     al, 10
-        jne     .cm
-        jmp     .nl
+        je      .nl
+        ; `;` 之后同一行可能还有 `}`（`if c { a; b }`、`done = 1; }`）。
+        ; 分号只吃到行尾会把块尾一起吞掉，块再也闭不上。
+        ; 这一步必须在跳过空格**之前**判断，否则 `; }` 里的 `}` 会被
+        ; 空格分支推进过去，读到行尾才停。
+        cmp     al, '}'
+        je      .d
+        inc     rsi
+        jmp     .cm2
 .d:     ret
+
+; 跳过空白与换行（但不吞语句）。调用方负责用回退点撤销。
+hl_ws_nl:
+        jmp     hl_ws
 
 ; 只跳空格/Tab，不跨行。用于判断「表达式是否已到行尾」
 hl_sp:
@@ -243,6 +257,8 @@ hl_symfind:
         jae     .no
         cmp     [rbx+HL_LEN], r13
         jne     .n
+        cmp     qword [rbx+HL_KIND], 0   ; 已出块的残留记录：无效
+        je      .n
         xor     r8, r8
 .c:     cmp     r8, r13
         jae     .hit
@@ -955,8 +971,73 @@ hl_atom:
         call    hl_emit
         jmp     .out
 .idx:   cmp     qword [rbx+HL_KIND], KIND_ARRAY
+        je      .idx64
+        cmp     qword [rbx+HL_KIND], KIND_U8
         jne     .notarr
+        ; ---- u8 读取：走 ldb / ldbi（字节寻址） ----
         inc     rsi
+        call    hl_ws
+        mov     r14, rsi
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .uidxgen
+        cmp     al, '9'
+        ja      .uidxgen
+        call    hl_num
+        mov     r13, rax
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .uidxback
+        inc     rsi
+        mov     rcx, OP_LDBI
+        mov     r8, r12
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        mov     [rax+C_TTRUE], r13      ; ldbi 的立即数走 TTRUE 位
+        jmp     .out
+.uidxback: mov  rsi, r14
+.uidxgen:
+        mov     r14, rsi
+        call    hl_atom_reg
+        cmp     rax, 16
+        jae     .uidxfull
+        mov     r13, rax
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .uidxfull2
+        inc     rsi
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r13
+        mov     rcx, OP_LDB
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        jmp     .out
+.uidxfull2: mov rsi, r14
+.uidxfull:
+        ; 下标是复杂表达式：算进临时寄存器，再 ldb(base<<32|idx)
+        mov     rsi, r14
+        call    hl_talloc
+        mov     r13, rax
+        mov     rdi, r13
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .badbrack
+        inc     rsi
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r13
+        mov     rcx, OP_LDB
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.idx64: inc     rsi
         call    hl_ws
         mov     r14, rsi
         ; 下标是立即数？ 一格 lda 直接算绝对地址
@@ -1709,6 +1790,46 @@ hl_stmt:
         call    hl_ws
         cmp     byte [rsi], '['
         je      .varr
+        ; ---- 字节数组： var a = u8[n] ----
+        ; 不引入 [u8; N] 这种新语法，避免和老数组字面量冲突。
+        ; u8[0] 之外不需要写元素：scratch 由 VirtualAlloc 清零提交，
+        ; 新分配的字节区天然全 0。
+        cmp     byte [rsi], 'u'
+        jne     .notu8
+        cmp     byte [rsi+1], '8'
+        jne     .notu8
+        cmp     byte [rsi+2], '['
+        jne     .notu8
+        add     rsi, 3
+        call    hl_ws
+        call    hl_num
+        mov     r14, rax                ; 元素个数
+        test    r14, r14
+        jz      .badexpr
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .badbrack
+        inc     rsi
+        ; 按 word 记长度：ceil(n/8)，保证两种数组混用时地址不重叠
+        mov     r15, r14
+        add     r15, 7
+        shr     r15, 3
+        mov     rax, [g_hl_word]
+        mov     rcx, rax
+        add     rcx, r15
+        cmp     rcx, SCRATCH_W-1
+        jae     .badmem
+        mov     [g_hl_word], rcx
+        mov     rcx, [g_hl_vname]
+        mov     rdx, [g_hl_vlen]
+        mov     r8d, KIND_U8
+        mov     r9, rax                 ; 基址（word 号）
+        mov     r10, r14                ; 逻辑长度（元素）
+        call    hl_symdef
+        test    rax, rax
+        jz      .badsym
+        jmp     .out
+.notu8:
 
         ; ---- 标量：优先领一个常驻寄存器 ----
         call    hl_regalloc
@@ -1849,6 +1970,11 @@ hl_stmt:
         ; ---- else ----
         ; 有 else 时，真分支末尾要一条 jmp 越过假分支，假分支的落点改到
         ; else 块之后。没有 else 时这一格不产生，判定全在编译期。
+        ;
+        ; `}` 之后可能跟着分号、空白、换行、注释——先把它们跳干净，再看
+        ; 下一个 token 是不是 else。跳过之后若不是 else，游标就停在
+        ; 下一条语句的起点上；不能退回 `}` 后面，否则那些空白会被
+        ; 再跳一次，而语句边界就对不齐了。
         call    hl_ws
         cmp     byte [rsi], 'e'
         je      .ifel
@@ -2164,7 +2290,7 @@ hl_stmt:
         call    hl_expr
         jmp     .out
 .asgx:  cmp     qword [rbx+HL_KIND], KIND_ARRAY
-        jne     .notarr
+        jne     .asgu8
         inc     rsi
         call    hl_ws
         ; 下标是常驻寄存器？ 用 stax 一格写回
@@ -2178,6 +2304,48 @@ hl_stmt:
         jne     .asgxr
         inc     rsi
         call    hl_ws
+        ; ---- 数组元素复合赋值： a[i] += v 等 ----
+        ; 先读出来（ldax），在寄存器里原地算，再写回去（stax）。
+        ; 三格，比 `t = a[i]; t = t + v; a[i] = t` 少一次中间变量。
+        movzx   eax, byte [rsi]
+        cmp     al, '+'
+        je      .xck
+        cmp     al, '-'
+        je      .xck
+        cmp     al, '*'
+        je      .xck
+        cmp     al, '/'
+        je      .xck
+        cmp     al, '%'
+        jne     .xplain
+.xck:   cmp     byte [rsi+1], '='
+        jne     .xplain
+        mov     [g_hl_copch], rax
+        add     rsi, 2
+        call    hl_ws
+        call    hl_talloc
+        mov     r12, rax                ; 同时充当读出的值和结果
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r15
+        mov     rcx, OP_LDAX
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        mov     rdi, r12
+        call    hl_copnd
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r15
+        mov     rcx, OP_STAX
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.xplain:
         cmp     byte [rsi], '='
         jne     .badeq
         inc     rsi
@@ -2234,6 +2402,116 @@ hl_stmt:
         mov     rcx, OP_STW
         mov     r8, r12
         mov     r9, r13
+        call    hl_emit
+        call    hl_tfree
+        call    hl_tfree
+        jmp     .out
+
+;--------------- u8 数组元素写 ----------------
+; 形式与 64 位数组完全同构，只是 opcode 换成 stb / stbi。
+; 下标是常驻寄存器时一格 stb 完成；常量下标走 stbi。
+.asgu8: inc     rsi
+        call    hl_ws
+        mov     r14, rsi
+        call    hl_atom_reg
+        cmp     rax, 16
+        jae     .asgu8c
+        mov     r15, rax
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .asgu8r
+        ; 下标在寄存器：检查是不是复合赋值
+        inc     rsi
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '+'
+        je      .u8cop
+        cmp     al, '-'
+        je      .u8cop
+        cmp     al, '*'
+        je      .u8cop
+        cmp     al, '/'
+        je      .u8cop
+        cmp     al, '%'
+        jne     .u8plain
+.u8cop: cmp     byte [rsi+1], '='
+        jne     .u8plain
+        mov     [g_hl_copch], rax
+        add     rsi, 2
+        call    hl_ws
+        call    hl_talloc
+        mov     r12, rax
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r15
+        mov     rcx, OP_LDB
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        mov     rdi, r12
+        call    hl_copnd
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r15
+        mov     rcx, OP_STB
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.u8plain:
+        cmp     byte [rsi], '='
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r12, rax
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r15
+        mov     rcx, OP_STB
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.asgu8r: mov    rsi, r14
+.asgu8c:
+        ; 复杂下标表达式：先算下标，再 stb(base<<32|idx)
+        mov     rsi, r14
+        call    hl_talloc
+        mov     r15, rax
+        mov     rdi, r15
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .badbrack
+        inc     rsi
+        call    hl_ws
+        cmp     byte [rsi], '='
+        jne     .badeq
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        mov     r12, rax
+        mov     rdi, r12
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r15
+        mov     rcx, OP_STB
+        mov     r8, r12
+        mov     r9, rax
         call    hl_emit
         call    hl_tfree
         call    hl_tfree
@@ -2405,6 +2683,13 @@ hl_enter:
         mov     [rdx+LS_OBT], rcx
         mov     rcx, [g_hl_lbf]
         mov     [rdx+LS_OBF], rcx
+        ; 块作用域：记下进块时的符号表长度和寄存器分配数。
+        ; 出块时回滚这两个游标，块内声明的名字和领到的 r0..r5
+        ; 一起作废——这就是内存回收，编译期完成，运行时零成本。
+        mov     rcx, [g_hl_nsyms]
+        mov     [rdx+LS_NSYM], rcx
+        mov     rcx, [g_hl_nreg]
+        mov     [rdx+LS_NREG], rcx
         ; 注意：lbrk / lcnt 不压栈。它们表示「最近一层循环」，
         ; 进 if 块不该把它们清掉，否则 if 里的 break 会找不到循环。
         inc     qword [g_hl_depth]
@@ -2414,6 +2699,33 @@ hl_leave:
         cmp     qword [g_hl_depth], 0
         je      .o
         dec     qword [g_hl_depth]
+        ; 本层记录 = 深度减一之后的那一条。注意这条记录恒存在，
+        ; 即使回到深度 0（顶层的 if/for 块）也要走回滚。
+        mov     rax, [g_hl_depth]
+        imul    rax, LS_SZ
+        lea     rdx, [g_hl_ls]
+        add     rdx, rax
+        ; ---- 块作用域回滚：块内声明的名字作废 ----
+        ; 光把游标调回去不够：hl_symfind 扫 [0,nsyms)，但记录还在表里，
+        ; 下一次 hl_symdef 覆盖写时同名判断会撞上残留。所以把被删掉的那
+        ; 几条的 HL_LEN / HL_KIND 清零。
+        mov     r8, [rdx+LS_NSYM]
+        mov     r9, [g_hl_nsyms]
+        cmp     r9, r8
+        jbe     .rb
+        lea     r10, [g_hl_syms]
+.clr:   cmp     r8, r9
+        jae     .rb
+        mov     rax, r8
+        imul    rax, HL_RECSZ
+        add     rax, r10
+        mov     qword [rax+HL_LEN], 0
+        mov     qword [rax+HL_KIND], 0
+        inc     r8
+        jmp     .clr
+.rb:    mov     rax, [rdx+LS_NSYM]
+        mov     [g_hl_nsyms], rax
+        ; 回到上一层
         mov     rax, [g_hl_depth]
         test    rax, rax
         jz      .top
