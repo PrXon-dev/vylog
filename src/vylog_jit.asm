@@ -99,6 +99,9 @@ g_jit_rej1      dq 0
 g_jit_rejcell   dq 0
 g_jit_rej2      dq 0
 g_jit_crossed   dq 0              ; 扫描中是否已跨过跳转落点
+g_jit_cop       dq 0              ; cmp 发码器暂存的操作码
+g_jit_cw        dq 0              ; cmp 发码器暂存的立即数字节数
+g_jit_aimm      dq 0              ; maddi 的 A 寄存器号
 g_jit_ccop      dq 0              ; 扫描中的当前操作码（不与条件码暂存混用）
 g_jit_map       dq JIT_NSLOT dup(?)
 g_jit_freq      dq JIT_NSLOT dup(?)
@@ -254,7 +257,25 @@ jx_incd:
         jmp     je_b
 
 ; add r64, imm32    r9 = 寄存器, ecx = 立即数
+;
+; 立即数放进 imm8 有符号范围时发 83 /0 id（4 字节），而不是 81 /0 id
+; （7 字节）。取指带宽是真的瓶颈：biz 的循环体 175 字节，而 addi 0xb
+; / addi 1 这类短立即数占了 21 字节。
 jx_addimm:
+        cmp     ecx, 127
+        jg      .w32
+        cmp     ecx, -128
+        jl      .w32
+        call    jx_rexb
+        mov     r8d, 0x83
+        call    je_b
+        mov     r8d, r9d
+        and     r8d, 7
+        or      r8d, 0xC0
+        call    je_b
+        mov     r8d, ecx
+        jmp     je_b
+.w32:
         call    jx_rexb
         mov     r8d, 0x81
         call    je_b
@@ -264,6 +285,47 @@ jx_addimm:
         call    je_b
         mov     r8d, ecx
         jmp     je_d
+
+;---------------------------------------------------------------------
+;  cmp r64, imm    r9 = 寄存器, rdx = 立即数
+;
+;  立即数落在 imm8 有符号范围内就发 83 /7 ib（4 字节），否则 81 /7 id
+; （7 字节）。取指带宽是瓶颈：biz 的循环体 175 字节里有三个 cmp，
+;  全部走 imm32 时多花 9 字节。
+;
+;  pushfq/popfq 保住入口标志位：调用点（.cc_bk）刚用 cmp rax,rdx 判过
+;  「能否放进 imm32」，紧接着的 jne 依赖那次比较的结果。这里的范围
+;  判断自己也要用 cmp，会覆盖掉它，所以进出各存一次。
+;  两条 pushfq/popfq 只影响编译期（每次 JIT 编译跑一遍），不进热路径。
+;  自己重算。这里改成完全不依赖入口标志：调用点自行决定是否调用。
+;---------------------------------------------------------------------
+jx_cmpimm:
+        pushfq
+        mov     [g_jit_cop], 0x81
+        mov     qword [g_jit_cw], 4
+        cmp     rdx, 127
+        jg      .w
+        cmp     rdx, -128
+        jl      .w
+        mov     [g_jit_cop], 0x83
+        mov     qword [g_jit_cw], 1
+.w:     call    jx_rexb
+        mov     r8, [g_jit_cop]
+        call    je_b
+        mov     r8d, 0xF8               ; /7
+        mov     eax, r9d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+        mov     r8d, edx
+        cmp     qword [g_jit_cw], 1
+        je      .cb
+        call    je_d
+        popfq
+        ret
+.cb:    call    je_b
+        popfq
+        ret
 
 ; imul r64, r/m64, imm32    r9 = 目标, r11 = 源寄存器, ecx = 立即数
 jx_imulimm:
@@ -1381,11 +1443,16 @@ v_jit_compile:
         call    jx_opnd
         mov     [g_jit_bis], rax
         mov     [g_jit_bval], rdx
+        ; A 与 B 落在同一个物理寄存器：mov 是恒等的，整格不发码。
+        ; biz 里有 `mov 10,4` 这类搬运，槽 10 是临时槽、槽 4 是 tmp，
+        ; 两者若都被分配了寄存器且恰为同一个，这条就是白发的。
         cmp     qword [g_jit_ais], 0
         je      .mov_amem
         cmp     qword [g_jit_bis], 0
         je      .mov_ab
-        ; dst=reg, src=reg：mov dst, src
+        mov     rax, [g_jit_aval]
+        cmp     rax, [g_jit_bval]
+        je      .plain                  ; 同寄存器，恒等
         mov     r9, [g_jit_aval]
         mov     r11, [g_jit_bval]
         mov     r10b, 0x8B
@@ -1647,20 +1714,8 @@ v_jit_compile:
         jmp     .cc_t
 .cca_breg:
         mov     r9, [g_jit_bval]
-        mov     r8d, r9d                ; cmp r64, imm32
-        shr     r8d, 3
-        and     r8d, 1
-        or      r8d, 0x48
-        call    je_b
-        mov     r8d, 0x81
-        call    je_b
-        mov     r8d, 0xF8
-        mov     eax, r9d
-        and     eax, 7
-        or      r8d, eax
-        call    je_b
-        mov     r8d, dword [g_jit_kval+0]
-        call    je_d
+        mov     rdx, [g_jit_kval+0]
+        call    jx_cmpimm
         jmp     .cc_t
 
 .cc_bk:
@@ -1680,20 +1735,8 @@ v_jit_compile:
         cmp     qword [g_jit_ais], 0
         je      .cc_kamem
         mov     r9, [g_jit_aval]
-        mov     r8d, r9d                 ; cmp r64, imm32
-        shr     r8d, 3
-        and     r8d, 1
-        or      r8d, 0x48                ; REX.W | REX.B
-        call    je_b
-        mov     r8d, 0x81
-        call    je_b
-        mov     r8d, 0xF8
-        mov     eax, r9d
-        and     eax, 7
-        or      r8d, eax
-        call    je_b
-        mov     r8d, dword [g_jit_kval+rcx*8]
-        call    je_d
+        mov     rdx, [g_jit_kval+rcx*8]
+        call    jx_cmpimm
         jmp     .cc_t
 .cc_kamem:
         ; cmp qword [rdi+disp32], imm32  ->  48 81 BF disp32 imm32
