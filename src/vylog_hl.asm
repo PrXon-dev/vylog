@@ -44,12 +44,14 @@ FX_CELL     = 0
 FX_FIELD    = 8
 FX_LABEL    = 16
 
-LS_SZ       = 40
+LS_SZ       = 56
 LS_TOP      = 0
 LS_BT       = 8
 LS_BF       = 16
 LS_OBT      = 24
 LS_OBF      = 32
+LS_BRK      = 40            ; break 出口标签（0 = 当前不在循环里）
+LS_CNT      = 48            ; continue 入口标签
 
 HL_MAXSYM   = 256
 HL_MAXFIX   = 2048
@@ -483,6 +485,8 @@ hl_expr:
         je      .regback
         cmp     al, '/'
         je      .regback
+        cmp     al, '%'
+        je      .regback
         mov     rcx, OP_ADD
         cmp     r13b, '-'
         jne     .e1
@@ -683,6 +687,9 @@ hl_term:
         je      .gotop
         mov     r13, OP_DIV
         cmp     al, '/'
+        je      .gotop
+        mov     r13, OP_MOD
+        cmp     al, '%'
         jne     .out
 .gotop: inc     rsi
         call    hl_ws
@@ -695,10 +702,14 @@ hl_term:
         call    hl_emit
         call    hl_ws
         jmp     .l
-.gen:   ; 右边是立即数且运算符是 '*'？ 直接 muli，省掉 ldi + mul 两格
+.gen:   ; 右边是立即数？ '*' -> muli，'%' -> modi，各一格
+        mov     qword [rsp+0x18], OP_MULI
         cmp     r13, OP_MUL
+        je      .timm
+        mov     qword [rsp+0x18], OP_MODI
+        cmp     r13, OP_MOD
         jne     .genfull
-        movzx   eax, byte [rsi]
+.timm:  movzx   eax, byte [rsi]
         cmp     al, '0'
         jb      .genfull
         cmp     al, '9'
@@ -729,6 +740,8 @@ hl_term:
         je      .nomimul
         cmp     al, '/'
         je      .nomimul
+        cmp     al, '%'
+        je      .nomimul
         pop     rax
         mov     rsi, rbx
         jmp     .genfull
@@ -737,7 +750,7 @@ hl_term:
         mov     rsi, rbx
         jmp     .genfull
 .okmi:  pop     rax
-        mov     rcx, OP_MULI
+        mov     rcx, [rsp+0x18]
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -880,6 +893,37 @@ hl_atom:
         call    hl_genatom
         jmp     .out
 .nogen:
+        ; len(a)：数组长度在编译期已知，直接折成立即数，零额外格
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_len]
+        call    hl_kw
+        test    rax, rax
+        jz      .nolen
+        call    hl_ws
+        cmp     byte [rsi], '('
+        jne      .notcell
+        inc     rsi
+        call    hl_ws
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     rcx, rax
+        call    hl_symfind
+        test    rax, rax
+        jz      .undef
+        mov     rbx, rax
+        call    hl_ws
+        cmp     byte [rsi], ')'
+        jne     .badbrack
+        inc     rsi
+        mov     rax, [rbx+HL_SIZE]
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        jmp     .out
+.nolen:
         mov     rcx, [g_hl_tname]
         mov     rdx, [g_hl_tlen]
         call    hl_symfind
@@ -1147,6 +1191,135 @@ hl_opname:
         ret
 
 ;---------------------------------------------------------------------
+;  复合赋值右半：dst = dst <op> EXPR
+;    in : rdi = 已经持有左值的寄存器, g_hl_copch = 运算符字符
+;    左值在寄存器里，所以「+=」可以直接折成 addi/madd，零搬运。
+;---------------------------------------------------------------------
+hl_copnd:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        sub     rsp, 0x20
+        mov     r12, rdi
+        call    hl_ws
+        mov     r13, [g_hl_copch]
+        ; '+' 先试累计折叠： x += a*b  一条 madd
+        cmp     r13b, '+'
+        jne     .nofold
+        mov     rdi, r12
+        call    hl_try_madd
+        cmp     rax, 1
+        je      .out
+.nofold:
+        ; 右操作数是常驻寄存器、后面不接 * / % 时直接用，零临时
+        mov     r14, rsi
+        call    hl_atom_reg
+        cmp     rax, -1
+        je      .gen
+        mov     [rsp+0x08], rax
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '*'
+        je      .back
+        cmp     al, '/'
+        je      .back
+        cmp     al, '%'
+        je      .back
+        mov     rcx, OP_ADD
+        cmp     r13b, '+'
+        je      .e1
+        mov     rcx, OP_SUB
+        cmp     r13b, '-'
+        je      .e1
+        mov     rcx, OP_MUL
+        cmp     r13b, '*'
+        je      .e1
+        mov     rcx, OP_DIV
+        cmp     r13b, '/'
+        je      .e1
+        mov     rcx, OP_MOD
+.e1:    mov     r8, r12
+        mov     r9, [rsp+0x08]
+        call    hl_emit
+        jmp     .out
+.back:  mov     rsi, r14
+.gen:   ; 立即数：+ * % 有单格形式，- / 退两格
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .full
+        cmp     al, '9'
+        ja      .full
+        mov     r14, rsi
+        call    hl_num
+        mov     rbx, rax
+        call    hl_sp
+        movzx   eax, byte [rsi]
+        cmp     al, '*'
+        je      .roll
+        cmp     al, '/'
+        je      .roll
+        cmp     al, '%'
+        je      .roll
+        mov     rcx, OP_ADDI
+        cmp     r13b, '+'
+        je      .imm
+        mov     rcx, OP_MULI
+        cmp     r13b, '*'
+        je      .imm
+        mov     rcx, OP_MODI
+        cmp     r13b, '%'
+        je      .imm
+        call    hl_talloc
+        mov     r15, rax
+        mov     rcx, OP_LDI
+        mov     r8, r15
+        mov     r9, rbx
+        call    hl_emit
+        mov     rcx, OP_SUB
+        cmp     r13b, '-'
+        je      .imm2
+        mov     rcx, OP_DIV
+.imm2:  mov     r8, r12
+        mov     r9, r15
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.imm:   mov     r8, r12
+        mov     r9, rbx
+        call    hl_emit
+        jmp     .out
+.roll:  mov     rsi, r14
+.full:  call    hl_talloc
+        mov     rbx, rax
+        mov     rdi, rbx
+        call    hl_term
+        call    hl_ws
+        mov     rcx, OP_ADD
+        cmp     r13b, '+'
+        je      .e2
+        mov     rcx, OP_SUB
+        cmp     r13b, '-'
+        je      .e2
+        mov     rcx, OP_MUL
+        cmp     r13b, '*'
+        je      .e2
+        mov     rcx, OP_DIV
+        cmp     r13b, '/'
+        je      .e2
+        mov     rcx, OP_MOD
+.e2:    mov     r8, r12
+        mov     r9, rbx
+        call    hl_emit
+        call    hl_tfree
+.out:   add     rsp, 0x20
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
 ;  条件： EXPR (<|>|==|!=) EXPR
 ;  结果格写进 C_TTRUE/C_TFALSE，指向当前块的 g_hl_lbt / g_hl_lbf
 ;---------------------------------------------------------------------
@@ -1155,9 +1328,29 @@ hl_cond:
         push    r12
         push    r13
         sub     rsp, 0x20
-        mov     r12, rsi
+        ; 一个条件里可能串联多个比较（&& / ||）。每一次比较用
+        ; g_hl_clbt / g_hl_clbf 作为自己的真/假落点：链尾那一次直接
+        ; 落到块的真/假标签，中间那几次落到下一格比较（短路）。
+        mov     rax, [g_hl_lbt]
+        mov     [g_hl_clbt], rax
+        mov     rax, [g_hl_lbf]
+        mov     [g_hl_clbf], rax
+.parse: mov     r12, rsi
         call    hl_atom_reg
         cmp     rax, -1
+        je      .lhsgen
+        ; 左边只是「一个名字」还不够：后面若跟着算术运算符（k % 2 == 0、
+        ; a + b > c），那这个名字不是整个左值，退回去走完整表达式路径。
+        movzx   ecx, byte [rsi]
+        cmp     cl, '*'
+        je      .lhsgen
+        cmp     cl, '/'
+        je      .lhsgen
+        cmp     cl, '%'
+        je      .lhsgen
+        cmp     cl, '+'
+        je      .lhsgen
+        cmp     cl, '-'
         je      .lhsgen
         mov     [g_hl_cl], rax          ; 左边已经在寄存器里
         mov     qword [g_hl_lreg], 1
@@ -1185,10 +1378,20 @@ hl_cond:
         mov     eax, E_COND
         call    hl_err
         jmp     .out
+        ; <= 就是 !(b < a)：不新增指令，借 lt 交换两边 + 交换真假落点
+        ; >= 就是 !(a < b)：只交换真假落点
 .lt:    mov     r13d, 1
+        inc     rsi
+        cmp     byte [rsi], '='
+        jne     .rhs
+        mov     r13d, 5
         inc     rsi
         jmp     .rhs
 .gt:    mov     r13d, 2
+        inc     rsi
+        cmp     byte [rsi], '='
+        jne     .rhs
+        mov     r13d, 6
         inc     rsi
         jmp     .rhs
 .eq:    cmp     byte [rsi+1], '='
@@ -1229,38 +1432,106 @@ hl_cond:
         mov     rcx, OP_LT
         mov     r8, r12
         mov     r9, rbx
+        mov     qword [g_hl_flip], 0    ; 交换真/假落点？
         cmp     r13d, 3
-        jb      .pick
-        mov     rcx, OP_JZ
+        je      .isjz
         cmp     r13d, 4
-        jne     .pick
-        mov     rcx, OP_JNZ
+        je      .isjnz
+        jmp     .pick
+.isjz:  mov     rcx, OP_JZ
+        jmp     .pick
+.isjnz: mov     rcx, OP_JNZ
 .pick:  cmp     r13d, 2
-        jne     .emit2
-        mov     r8, rbx                 ; '>' 交换两边
+        je      .swapop
+        cmp     r13d, 5
+        je      .swapall
+        cmp     r13d, 6
+        je      .swapneg
+        jmp     .sc
+.swapop: mov    r8, rbx                 ; '>' 交换两边
         mov     r9, r12
-.emit2: call    hl_emit
+        jmp     .sc
+.swapall: mov   r8, rbx                 ; '<=' 交换两边 + 交换落点
+        mov     r9, r12
+.swapneg: mov   qword [g_hl_flip], 1
+.sc:    ; ---- 短路：先看后面有没有 && / || ----
+        ; 必须在登记 fixup 之前决定，否则这一格的落点已经钉死了。
+        ; rcx/r8/r9 是 hl_emit 的操作数，先存进全局，等下原样还原。
+        mov     [g_hl_cop], rcx
+        mov     [g_hl_cea], r8
+        mov     [g_hl_ceb], r9
+        mov     r9, [g_hl_clbt]
+        mov     r10, [g_hl_clbf]
+        mov     qword [g_hl_chain], 0
+        call    hl_ws
+        cmp     byte [rsi], '&'
+        je      .scand
+        cmp     byte [rsi], '|'
+        jne     .fix
+        cmp     byte [rsi+1], '|'
+        jne     .badc
+        ; A || B ：A 真 -> 块真，A 假 -> 继续判 B
+        call    hl_newlabel
+        mov     rcx, rax
+        mov     rdx, [g_hl_n]
+        inc     rdx                     ; 本格还没发出，n 就是本格号
+        call    hl_bind
+        mov     r10, rax
+        mov     r9, [g_hl_lbt]
+        add     rsi, 2
+        mov     qword [g_hl_chain], 1
+        jmp     .fix
+.scand: cmp     byte [rsi+1], '&'
+        jne     .badc
+        ; A && B ：A 假 -> 块假，A 真 -> 继续判 B
+        call    hl_newlabel
+        mov     rcx, rax
+        mov     rdx, [g_hl_n]
+        inc     rdx
+        call    hl_bind
+        mov     r9, rax
+        mov     r10, [g_hl_lbf]
+        add     rsi, 2
+        mov     qword [g_hl_chain], 1
+.fix:   cmp     qword [g_hl_flip], 0
+        je      .noflip
+        xchg    r9, r10                 ; <= / >=：真值落「假」标签
+.noflip:
+        mov     [g_hl_clbt], r9         ; 本格最终的真/假落点
+        mov     [g_hl_clbf], r10
+        mov     rcx, [g_hl_cop]         ; 还原 op / A / B
+        mov     r8, [g_hl_cea]
+        mov     r9, [g_hl_ceb]
+        call    hl_emit
         test    rax, rax
         jz      .out
         mov     r12, rax
         mov     rcx, r12
         add     rcx, C_TTRUE
         xor     edx, edx
-        mov     r8, [g_hl_lbt]
+        mov     r8, [g_hl_clbt]
         call    hl_fixup
         mov     rcx, r12
         add     rcx, C_TFALSE
         xor     edx, edx
-        mov     r8, [g_hl_lbf]
+        mov     r8, [g_hl_clbf]
         call    hl_fixup
         ; 释放本条件表达式借用的临时寄存器
         cmp     qword [g_hl_lreg], 0
         jne     .f1
         call    hl_tfree
 .f1:    cmp     qword [g_hl_rreg], 0
-        jne     .out
+        jne     .f2
         call    hl_tfree
-        jmp     .out
+.f2:    cmp     qword [g_hl_chain], 0
+        je      .out
+        ; 后面还有条件：恢复块级落点，接着解析下一个比较
+        mov     rax, [g_hl_lbt]
+        mov     [g_hl_clbt], rax
+        mov     rax, [g_hl_lbf]
+        mov     [g_hl_clbf], rax
+        call    hl_ws
+        jmp     .parse
 .badc:  mov     eax, E_COND
         call    hl_err
 .out:   add     rsp, 0x20
@@ -1392,6 +1663,30 @@ hl_stmt:
         call    hl_kw
         test    rax, rax
         jnz     .jump
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_else]
+        call    hl_kw
+        test    rax, rax
+        jnz     .else
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_while]
+        call    hl_kw
+        test    rax, rax
+        jnz     .for
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_break]
+        call    hl_kw
+        test    rax, rax
+        jnz     .brk
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_cont]
+        call    hl_kw
+        test    rax, rax
+        jnz     .cont
         jmp     .asg
 
 ;--------------------------- var ---------------------------
@@ -1507,8 +1802,9 @@ hl_stmt:
         jmp     .out
 
 ;--------------------------- print -------------------------
+; print e[, e]*   —— 每个表达式一格 out，逗号分隔可输出多个值
 .print: call    hl_ws
-        call    hl_talloc
+.p1:    call    hl_talloc
         mov     r12, rax
         mov     rdi, r12
         call    hl_expr
@@ -1519,7 +1815,12 @@ hl_stmt:
         xor     r9d, r9d
         call    hl_emit
         call    hl_tfree
-        jmp     .out
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .out
+        inc     rsi
+        call    hl_ws
+        jmp     .p1
 
 ;--------------------------- if ----------------------------
 .if:    call    hl_enter
@@ -1544,13 +1845,64 @@ hl_stmt:
         call    hl_bind
         call    hl_block
         mov     r14, [g_hl_lsp]
+
+        ; ---- else ----
+        ; 有 else 时，真分支末尾要一条 jmp 越过假分支，假分支的落点改到
+        ; else 块之后。没有 else 时这一格不产生，判定全在编译期。
+        call    hl_ws
+        cmp     byte [rsi], 'e'
+        je      .ifel
+        mov     rcx, [r14+LS_BF]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        call    hl_leave
+        jmp     .out
+.ifel:  mov     r15, rsi
+        mov     rcx, rsi
+        mov     edx, 4
+        lea     r8, [kw_else]
+        call    .kwat
+        test    rax, rax
+        jz      .ifnoel
+        mov     rsi, r15
+        add     rsi, 4
+        ; 真分支末尾跳过假分支
+        call    hl_newlabel
+        mov     r15, rax                ; 跳过假分支的落点
+        mov     rcx, OP_JMP
+        xor     r8d, r8d
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     rcx, rax
+        add     rcx, C_NEXT
+        xor     edx, edx
+        mov     r8, r15
+        call    hl_fixup
+        ; 假分支从这里开始
+        mov     rcx, [r14+LS_BF]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        call    hl_ws
+        cmp     byte [rsi], '{'
+        jne     .badbrace
+        inc     rsi
+        call    hl_block
+        mov     r14, [g_hl_lsp]
+        mov     rcx, r15
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        call    hl_leave
+        jmp     .out
+.ifnoel:
         mov     rcx, [r14+LS_BF]
         mov     rdx, [g_hl_n]
         call    hl_bind
         call    hl_leave
         jmp     .out
 
-;--------------------------- for ---------------------------
+;--------------------------- for / while ---------------------------
 .for:   call    hl_enter
         cmp     qword [g_hl_err], 0
         jne     .out
@@ -1566,6 +1918,14 @@ hl_stmt:
         call    hl_newlabel
         mov     [r14+LS_BF], rax
         mov     [g_hl_lbf], rax
+        ; continue 回到条件求值的第一格（LS_TOP）；break 落到循环之后。
+        ; 这两处存的都是**标签号**（fixup 要的），不是格号。
+        mov     rcx, [r14+LS_TOP]
+        mov     [r14+LS_CNT], rcx
+        mov     [g_hl_lcnt], rcx
+        mov     rcx, [r14+LS_BF]
+        mov     [r14+LS_BRK], rcx
+        mov     [g_hl_lbrk], rcx
         call    hl_cond
         cmp     qword [g_hl_err], 0
         jne     .out
@@ -1593,6 +1953,64 @@ hl_stmt:
         mov     rdx, [g_hl_n]
         call    hl_bind
         call    hl_leave
+        jmp     .out
+
+; else 只在 if 的块尾被消费。走到语句分派说明它前面没有 if。
+.else:  mov     eax, E_COND
+        call    hl_err
+        jmp     .out
+
+; rcx=ptr rdx=len r8=cstr -> rax=1/0；只看 rcx，不依赖 rsi
+.kwat:  xor     r9, r9
+.kc:    cmp     r9, rdx
+        jae     .ke
+        movzx   eax, byte [r8+r9]
+        test    al, al
+        jz      .kno
+        movzx   r10d, byte [rcx+r9]
+        cmp     r10d, eax
+        jne     .kno
+        inc     r9
+        jmp     .kc
+.ke:    cmp     byte [r8+r9], 0
+        jne     .kno
+        mov     eax, 1
+        ret
+.kno:   xor     eax, eax
+        ret
+
+;--------------------------- break / continue ---------------------------
+; 都编成一条 jmp，复用循环已有的标签：零新增格。
+.brk:   cmp     qword [g_hl_lbrk], 0
+        je      .notloop
+        mov     rcx, OP_JMP
+        xor     r8d, r8d
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     rcx, rax
+        add     rcx, C_NEXT
+        xor     edx, edx
+        mov     r8, [g_hl_lbrk]
+        call    hl_fixup
+        jmp     .out
+.cont:  cmp     qword [g_hl_lcnt], 0
+        je      .notloop
+        mov     rcx, OP_JMP
+        xor     r8d, r8d
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     rcx, rax
+        add     rcx, C_NEXT
+        xor     edx, edx
+        mov     r8, [g_hl_lcnt]
+        call    hl_fixup
+        jmp     .out
+.notloop: mov    eax, E_COND
+        call    hl_err
         jmp     .out
 
 ;--------------------------- patch / jump ---------------------------
@@ -1670,6 +2088,49 @@ hl_stmt:
         jz      .maybeemit
         mov     rbx, rax
         call    hl_ws
+        ; ---- 复合赋值 x += e / -= / *= / /= / %= ----
+        movzx   eax, byte [rsi]
+        mov     r15d, eax
+        cmp     al, '+'
+        je      .ckcop
+        cmp     al, '-'
+        je      .ckcop
+        cmp     al, '*'
+        je      .ckcop
+        cmp     al, '/'
+        je      .ckcop
+        cmp     al, '%'
+        jne     .notcop
+.ckcop: cmp     byte [rsi+1], '='
+        jne     .notcop
+        mov     [g_hl_copch], r15
+        add     rsi, 2
+        cmp     qword [rbx+HL_KIND], KIND_REG
+        je      .copreg
+        cmp     qword [rbx+HL_KIND], KIND_SCALAR
+        jne     .notsca
+        ; 内存标量：读出来 -> 复合算 -> 写回去
+        call    hl_talloc
+        mov     r15, rax
+        mov     rcx, OP_LDA
+        mov     r8, r15
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        mov     rdi, r15
+        call    hl_copnd
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, OP_STA
+        mov     r8, r15
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        call    hl_tfree
+        jmp     .out
+.copreg:
+        mov     rdi, [rbx+HL_ADDR]
+        call    hl_copnd
+        jmp     .out
+.notcop:
         cmp     qword [rbx+HL_KIND], KIND_REG
         je      .asgreg
         cmp     byte [rsi], '['
@@ -1944,6 +2405,8 @@ hl_enter:
         mov     [rdx+LS_OBT], rcx
         mov     rcx, [g_hl_lbf]
         mov     [rdx+LS_OBF], rcx
+        ; 注意：lbrk / lcnt 不压栈。它们表示「最近一层循环」，
+        ; 进 if 块不该把它们清掉，否则 if 里的 break 会找不到循环。
         inc     qword [g_hl_depth]
         ret
 
@@ -1967,6 +2430,8 @@ hl_leave:
 .top:   mov     qword [g_hl_lsp], 0
         mov     qword [g_hl_lbt], 0
         mov     qword [g_hl_lbf], 0
+        mov     qword [g_hl_lbrk], 0
+        mov     qword [g_hl_lcnt], 0
 .o:     ret
 
 ;=====================================================================
@@ -2169,6 +2634,11 @@ v_is_hl:
         pop     rsi
         ret
 
+kw_else  db 'else',0
+kw_while db 'while',0
+kw_break db 'break',0
+kw_cont  db 'continue',0
+kw_len   db 'len',0
 kw_var   db 'var',0
 kw_for   db 'for',0
 kw_if    db 'if',0

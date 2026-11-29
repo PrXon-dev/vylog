@@ -818,6 +818,8 @@ v_cmdline:
         mov     al, byte [rsi+3]
         cmp     al, 'b'                ; -nobind：不绑核（对照）
         je      .nobind
+        cmp     al, 'c'                ; -nocount：关掉 JIT 步数计账（A/B）
+        je      .nocnt
         jmp     .nocomp                ; -nocomp：只快速编译
 .l1:
         cmp     al, 'l'                ; -lowmem：输入/输出/历史按需提交
@@ -846,6 +848,8 @@ v_cmdline:
 .hotoff: mov   qword [g_hot_off], 1
         jmp     .skiparg
 .dumpcode: mov qword [g_dumpcode], 1
+        jmp     .skiparg
+.nocnt: mov     qword [g_nocount], 1
         jmp     .skiparg
 .bencharg:
         ; "-bench=" 后面跟十进制轮数

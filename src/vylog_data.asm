@@ -76,6 +76,7 @@ g_hot_bad1      dq -1
 g_hot_badst     dq 0
 g_hot_off       dq 0
 g_dumpcode      dq 0
+g_nocount       dq 0      ; -nocount：不发步数 lea（只用于 A/B，步数将失真）
 g_hot_okn       dq 0
 g_hot_badon     dq 0
 g_hot_lstop     dq 0

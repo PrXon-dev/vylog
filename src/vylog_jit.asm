@@ -35,6 +35,7 @@
 
 JIT_MAXCODE = 524288
 JIT_MAXLOOP = 16384
+JIT_NFIX    = JIT_MAXLOOP*8   ; 回填表容量；-nocount 下块更长、跳转更密
 JIT_SENT    = -2
 JIT_NSLOT   = 16
 JIT_NREG    = 7
@@ -111,8 +112,8 @@ g_jit_ccop      dq 0              ; 扫描中的当前操作码（不与条件�
 g_jit_map       dq JIT_NSLOT dup(?)
 g_jit_freq      dq JIT_NSLOT dup(?)
 g_jit_off       dq JIT_MAXLOOP dup(?)
-g_jit_fixoff    dq JIT_MAXLOOP*2 dup(?)
-g_jit_fixtgt    dq JIT_MAXLOOP*2 dup(?)
+g_jit_fixoff    dq JIT_NFIX dup(?)
+g_jit_fixtgt    dq JIT_NFIX dup(?)
 g_jit_nfix      dq 0
 g_jit_target    dq JIT_MAXLOOP dup(?)   ; 每格是否是跳转落点
 ; 可分配给槽的物理寄存器（x86 编号）
@@ -529,8 +530,9 @@ jx_add_rax:
 ; 登记回填：rcx = rel32 偏移，rdx = 目标格号
 je_fixadd:
         mov     rax, [g_jit_nfix]
-        cmp     rax, JIT_MAXLOOP*2
+        cmp     rax, JIT_NFIX
         jae     .o
+
         mov     r9, rax
         shl     r9, 3
         mov     [g_jit_fixoff+r9], rcx
@@ -876,6 +878,8 @@ jx_flush:
         mov     r11, [g_jit_pend]
         test    r11, r11
         jz      .o
+        cmp     qword [g_nocount], 0
+        jne     .nc
         mov     qword [g_jit_pend], 0
 
         cmp     qword [g_jit_leabr], 0
@@ -933,6 +937,8 @@ jx_flush:
         mov     r8d, r11d
         jmp     je_d
 .o:     ret
+.nc:    mov     qword [g_jit_pend], 0
+        ret
 
 ; 回边预算闸：cmp r9, budget ; jae 尾声
 jx_gate:

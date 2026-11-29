@@ -24,6 +24,16 @@ g_hl_err        dq 0
 g_hl_ok         dq 0
 g_hl_lbt        dq 0
 g_hl_lbf        dq 0
+g_hl_lbrk       dq 0
+g_hl_lcnt       dq 0
+g_hl_copch      dq 0            ; 复合赋值的运算符字符 (+ - * / %)
+g_hl_clbt      dq 0            ; 当前这一格比较的真落点
+g_hl_clbf      dq 0            ; 当前这一格比较的假落点
+g_hl_cop        dq 0            ; 条件格的 opcode
+g_hl_cea        dq 0            ; 条件格的 A
+g_hl_ceb        dq 0            ; 条件格的 B
+g_hl_flip       dq 0            ; 1 = 交换真/假落点（<= >=）
+g_hl_chain      dq 0            ; 1 = 后面还有 && / || 
 g_hl_ltop       dq 0
 g_hl_lsp        dq 0
 g_hl_tname      dq 0
