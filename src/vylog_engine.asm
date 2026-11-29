@@ -388,7 +388,38 @@ h_ldin:
 ; multiple-fallback: Version+1 only, history appended in order
 h_save:
         inc     qword [rdi+C_VER]
+        ; -lowmem 下历史区只提交了 512 KB（够 3.2 万条）。
+        ; 一旦写满就再提交一倍，否则第 3.2 万条之后就是访问违例。
         mov     rdx, [rbp+TC_HISTN]     ; per-thread history cursor: no shared write
+        cmp     qword [g_lowmem], 0
+        je      .hs_cap
+        test    rdx, rdx
+        jz      .hs_cap                 ; 第一条前面已提交
+        mov     rax, rdx
+        dec     rax
+        test    rax, 2047               ; 每 2048 条检查一次
+        jnz     .hs_cap
+        ; v_commit 会换掉 rcx/rdx/r8/r9，而换行器同时还握着
+        ; 本格的计数器与内存指针。按 Win64 保存再调。
+        push    rcx
+        push    rdx
+        push    r8
+        push    r9
+        push    r10
+        push    r11
+        mov     rcx, [rbp+TC_HISTP]
+        mov     rax, rdx
+        shl     rax, 4                  ; 历史条 16 字节
+        add     rcx, rax
+        mov     rdx, 65536              ; 再给 64 KB
+        call    v_commit
+        pop     r11
+        pop     r10
+        pop     r9
+        pop     r8
+        pop     rdx
+        pop     rcx
+.hs_cap:
         cmp     rdx, MAX_HIST           ; buffer holds exactly MAX_HIST entries
         jae     .full
         mov     rcx, [rbp+TC_HISTP]

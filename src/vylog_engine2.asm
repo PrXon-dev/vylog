@@ -9,7 +9,15 @@ v_make_input:
         sub     rsp, 0x20
         mov     rbx, [g_state+G_INPUT]
         xor     r12, r12
+        ; 写入前必须提交。
+        ; 以前 -lowmem 只提交一页却仍填 1048576 行，
+        ; 第 512 行之后就是访问违例——自检和所有 .vy 都崩在这里。
         mov     r13, 1048576
+        mov     rcx, rbx
+        mov     rdx, r13
+        shl     rdx, 3
+        call    v_commit
+.lfill:
 .l:     mov     rax, r12
         mov     rcx, 2654435761
         imul    rax, rcx
@@ -524,6 +532,14 @@ v_phase_shards:
         shl     rax, 20
         add     rax, [g_state+G_CELLCOPY]
         mov     rdi, rax
+        ; 先提交这份副本的整页，否则 rep movsq 会写进未提交页
+        push    rdi
+        mov     rcx, rdi
+        mov     rdx, MAX_CELLS*CELL_SIZE
+        mov     r8d, 1000h
+        mov     r9d, 4
+        call    [k_VirtualAlloc]
+        pop     rdi
         mov     rsi, [g_state+G_CELLCOPY]
         mov     rcx, [g_shardcells]
         shl     rcx, 3
@@ -588,10 +604,15 @@ v_phase_shards:
         add     rax, [g_state+G_WORKERS]
         mov     rbx, rax
 
+        ; 每核的私有格子表 / 输出段 / scratch 都是「先保留、用到才提交」。
+        ; 分片启动到这里，说明这一核真的要跑了，把它们提交出来。
         mov     rax, r12
         shl     rax, 20
         add     rax, [g_state+G_CELLCOPY]
         mov     [rbx+TC_CELLS], rax
+        mov     rcx, rax
+        mov     rdx, MAX_CELLS*CELL_SIZE
+        call    v_commit
 
         mov     rax, r12
         imul    rax, (NSLOT+NSYS)*8
@@ -603,12 +624,23 @@ v_phase_shards:
         add     rax, [g_state+G_OUTBUF]
         mov     [rbx+TC_OUT], rax
         mov     [rbx+TC_OUTN], rax
+        mov     rcx, rax
+        mov     rdx, MAX_OUTS*8
+        call    v_commit
 
+        ; 版本历史：地址空间在启动时整块保留，物理页按核提交。
+        ; 核 0 那份启动时已提交，这里是 1..N-1。
         mov     rax, r12
         imul    rax, MAX_HIST*16
         add     rax, [g_hist]
         mov     [rbx+TC_HISTP], rax
         mov     qword [rbx+TC_HISTN], 0
+        mov     rcx, rax
+        mov     rdx, MAX_HIST*16
+        cmp     qword [g_lowmem], 0
+        je      .hc_ok
+        mov     rdx, 524288             ; -lowmem: 和启动时核 0 那份一样多
+.hc_ok: call    v_commit
         mov     [rbx+TC_CPU], r12
         mov     rax, [g_shardcells]
         mov     [rbx+TC_NCELLS], rax    ; each shard has its own grid copy
@@ -616,6 +648,9 @@ v_phase_shards:
         imul    rax, SCRATCH_W*8
         add     rax, [g_scratch]
         mov     [rbx+TC_MEM], rax
+        mov     rcx, rax
+        mov     rdx, SCRATCH_W*8
+        call    v_commit
         mov     rax, SCRATCH_W
         dec     rax
         mov     [rbx+TC_MEMM], rax

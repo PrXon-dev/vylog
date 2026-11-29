@@ -30,7 +30,14 @@ KIND_SCALAR = 1
 KIND_ARRAY  = 2
 KIND_REG    = 3              ; 常驻寄存器：名字直接就是 r0..r9 之一
 
-NREG        = 10             ; 可分配给变量的寄存器数 r0..r9
+NREG        = 6              ; 可分配给变量的寄存器数 r0..r5
+;
+; 为什么是 6 而不是 10：JIT 原生内核占用 r6/r7/r9 三个寄存器——
+;   r6(rsi) = 输出游标   r7(rdi) = 槽数组   r9 = 已执行步数
+; 若把变量分配进这三个，原生代码把变量写进 rsi/rdi/r9，等于把输出
+; 指针和步数计数器踩烂。表现为「C[0] 读出天文数字」这类随机错误，
+; 而且只在变量少、恰好领到这个编号时才出现（变量多时退回内存反而正常）。
+; 所以 HL 层只用 r0..r5，把 r6..r9 留给运行期。
 
 FX_SZ       = 24
 FX_CELL     = 0
@@ -1394,6 +1401,8 @@ hl_stmt:
         jz      .badexpr
         mov     [g_hl_tname], rax
         mov     [g_hl_tlen], rdx
+        mov     [g_hl_vname], rax       ; 初值解析会重写 g_hl_tname，单独存
+        mov     [g_hl_vlen], rdx
         mov     rcx, rax
         call    hl_symfind
         test    rax, rax
@@ -1415,8 +1424,8 @@ hl_stmt:
         call    hl_expr                 ; 初值直接算进这个寄存器
         cmp     qword [g_hl_err], 0
         jne     .out
-        mov     rcx, [g_hl_tname]
-        mov     rdx, [g_hl_tlen]
+        mov     rcx, [g_hl_vname]
+        mov     rdx, [g_hl_vlen]
         mov     r8d, KIND_REG
         mov     r9, r14
         mov     r10d, 1
@@ -1440,8 +1449,8 @@ hl_stmt:
         mov     r8, rbx
         mov     r9, r14
         call    hl_emit
-        mov     rcx, [g_hl_tname]
-        mov     rdx, [g_hl_tlen]
+        mov     rcx, [g_hl_vname]
+        mov     rdx, [g_hl_vlen]
         mov     r8d, KIND_SCALAR
         mov     r9, r14
         mov     r10d, 1
@@ -1487,8 +1496,8 @@ hl_stmt:
         mov     rax, [g_hl_base]
         add     rax, rbx
         mov     [g_hl_word], rax
-        mov     rcx, [g_hl_tname]
-        mov     rdx, [g_hl_tlen]
+        mov     rcx, [g_hl_vname]
+        mov     rdx, [g_hl_vlen]
         mov     r8d, KIND_ARRAY
         mov     r9, [g_hl_base]
         mov     r10, rbx
@@ -1997,6 +2006,7 @@ v_compile_hl:
         mov     qword [g_state+G_ENTRY], 0
 
         ; 清格子表（64 字节对齐的一整块）
+        ; -lowmem 只提交了 512 KB，不能按 MAX_CELLS 清。
         mov     rdi, [g_state+G_CELLS]
         mov     rcx, MAX_CELLS*8
         xor     eax, eax
@@ -2302,9 +2312,9 @@ v_phase_hl:
         ; 前 16 格：格号 / 助记符 / A / B / NEXT / TTRUE / TFALSE
         xor     r12, r12
         mov     r15, [g_hl_n]
-        cmp     r15, 64
+        cmp     r15, 1400
         jbe     .dm
-        mov     r15, 64
+        mov     r15, 1400
 .dm:    cmp     r12, r15
         jae     .dmd
         mov     rax, r12
@@ -2414,12 +2424,14 @@ v_phase_hl:
         call    v_qpc
         mov     [g_hl_q0], rax
         ; ---- 先试特化：有回边且全部操作数落在 slot0..9 才编译 ----
+        cmp     qword [g_nocomp], 0
+        jne     .jitno                  ; -nocomp: 不做一次性特化，直接解释
         call    v_jit_compile
         test    rax, rax
         jz      .jitno
         mov     rcx, [g_state+G_SLOTBASE]
         mov     rdx, [g_state+G_OUTBUF]
-        mov     r8, 2000000000
+        mov     r8, [g_scratch]
         call    v_jit_run
         push    r14
         call    v_jit_report

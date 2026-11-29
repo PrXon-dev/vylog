@@ -44,6 +44,16 @@ op_table:
 
 g_state         dq 128 dup(?)
 g_ctx           dq 0
+g_lowmem        dq 0   ; -lowmem: 输入/输出/历史都按需提交
+g_nocomp        dq 0   ; -nocomp: 只做快速编译（长路径留给解释器）
+g_fullcomp      dq 0   ; -fullcomp: 全量编译（不设 JIT 上限）
+g_shared        dq 0   ; -shared: 多用户共用一个进程（diff 复用格子表）
+g_shared_users  dq 0   ; -shared=N 的用户数
+g_shared_files  dq 0   ; 每个用户跑的 .vy
+g_users         dq 0
+g_shared_hits   dq 0
+g_shared_miss   dq 0
+g_shared_edits  dq 0
 g_hist          dq 0   ; -> allocated buffer (MAX_HIST*16)
 g_histn         dq 0
 g_ADD_HITS      dq 0
@@ -308,6 +318,9 @@ kern_table:
   k_GetCurrentThread          dq RVA _GetCurrentThread
   k_VirtualProtect            dq RVA _VirtualProtect
   k_SetFilePointer            dq RVA _SetFilePointer
+  k_K32GetProcessMemoryInfo   dq RVA _K32GetProcessMemoryInfo
+  k_GetModuleFileNameA        dq RVA _GetModuleFileNameA
+  k_GetLastError              dq RVA _GetLastError
   dq 0
 
 kern_name db 'KERNEL32.DLL',0
@@ -375,3 +388,12 @@ _VirtualProtect dw 0
 align 8
 _SetFilePointer dw 0
   db 'SetFilePointer',0
+align 8
+_K32GetProcessMemoryInfo dw 0
+  db 'K32GetProcessMemoryInfo',0
+align 8
+_GetModuleFileNameA dw 0
+  db 'GetModuleFileNameA',0
+align 8
+_GetLastError dw 0
+  db 'GetLastError',0

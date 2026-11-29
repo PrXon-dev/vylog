@@ -28,6 +28,11 @@ g_hl_ltop       dq 0
 g_hl_lsp        dq 0
 g_hl_tname      dq 0
 g_hl_tlen       dq 0
+; var 声明的名字：解析初值时 hl_atom 会重写 g_hl_tname（它扫到 `a` 就把它
+; 当成"当前标识符"），所以声明名必须单独存一份，否则 `var d = a` 会把 d
+; 定义成 a 的别名——之后 d 根本查不到。
+g_hl_vname      dq 0
+g_hl_vlen       dq 0
 g_hl_cl         dq 0
 g_hl_lreg       dq 0
 g_hl_rreg       dq 0
