@@ -33,8 +33,8 @@
 ;  add r9, K。这条串行依赖一去掉，每格的周期下限就没了。
 ;=====================================================================
 
-JIT_MAXCODE = 262144
-JIT_MAXLOOP = 4096
+JIT_MAXCODE = 524288
+JIT_MAXLOOP = 16384
 JIT_SENT    = -2
 JIT_NSLOT   = 16
 JIT_NREG    = 7
@@ -74,10 +74,16 @@ g_jit_bis       dq 0
 g_jit_bval      dq 0
 g_jit_sa        dq 0
 g_jit_sb        dq 0
+g_jit_stax_v    dq 0   ; stax 的源值寄存器（算地址前先存下）
 ; 基本块内的常量传播状态：konst[s] = 1 表示槽 s 当前等于 kval[s]
 g_jit_konst     dq JIT_NSLOT dup(?)
 g_jit_kval      dq JIT_NSLOT dup(?)
 g_jit_dead      dq JIT_MAXLOOP dup(?)
+g_jit_pend2     dq JIT_NSLOT dup(?)      ; 每槽在飞的 ldi 候选格号（-1 = 无）
+g_jit_badin     dq JIT_NSLOT dup(?)      ; 该候选之后出现过真正读走槽值的格
+g_jit_xarr      dq JIT_NSLOT dup(?)      ; 该候选已越过跳转落点（常量表已清空）
+g_jit_nw        dq JIT_NSLOT dup(?)      ; 倒扫用：该槽最近一次被写的格号
+g_jit_qnext     dq JIT_MAXLOOP dup(?)    ; 该 ldi 之后最近一次写同槽的格号（0 = 无）
 g_jit_dbgdump   dq 64 dup(?)
 g_jit_ndead     dq 0
 g_jit_cand      dq 0
@@ -98,6 +104,7 @@ g_jit_target    dq JIT_MAXLOOP dup(?)   ; 每格是否是跳转落点
 ; 可分配给槽的物理寄存器（x86 编号）
 g_jit_pool      db 3,5,8,10,11,13,15
 
+s_dumppath  db '.jxcode',0
 s_jit_tag   db 13,10,'[JIT] ',0
 s_jit_sp    db 'specialised (native straight-line kernel)',13,10,0
 s_jit_fb    db 'fallback ',0
@@ -611,20 +618,42 @@ jx_bump:
         inc     qword [g_jit_pend]
         ret
 
-; add r9, pend   （49 83 C1 ib）
+; lea r9, [r9+pend]   （4D 8D 49/89 id）
+;
+; 用 lea 而不是 add：两者都是 1 条 1 周期，性能上实测没有差别（core.vy
+; 的差异在噪声范围内）。真正的价值是 lea **不写标志位**，于是「必须先
+; flush 再 cmp」这条约束不存在了，flush 的摆位可以只看控制流、不必迁就
+; 标志位。
+;
+; 但摆位仍然有两条硬约束：flush 必须在真/假分支的共同编译路径上（曾经
+; 挪进分支内部，arr.vy 的步数直接漏计 64%），也不能插在 cmp 与 jcc 之间
+; （会拆散可宏融合的 cmp/jcc，sum.vy 慢 11%）。现在放在 .cc 入口。
+;
+; 宽度必须按块长选：一律发 imm8 时块长超过 127 格高位会被截掉——dot.vy
+; 的数组字面量是一整块 16000 格，步数因此报成 25314 而不是 1600 万。
+; REX.W|R = 0x4D 在这里是对的：B 位扩展的是 rm 字段，而 rm 正是 r9
+; （与 jx_maskrcx 的 0x4C 不同，那里的 rm 是 rcx）。
 jx_flush:
         mov     r11, [g_jit_pend]
         test    r11, r11
         jz      .o
         mov     qword [g_jit_pend], 0
+        mov     r8d, 0x4D
+        call    je_b
+        cmp     r11, 127
+        ja      .w32
+        mov     r8d, 0x8D               ; lea r9, [r9+imm8]
+        call    je_b
         mov     r8d, 0x49
-        call    je_b
-        mov     r8d, 0x83
-        call    je_b
-        mov     r8d, 0xC1
         call    je_b
         mov     r8d, r11d
         jmp     je_b
+.w32:  mov     r8d, 0x8D               ; lea r9, [r9+imm32]
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, r11d
+        jmp     je_d
 .o:     ret
 
 ; 回边预算闸：cmp r9, budget ; jae 尾声
@@ -664,16 +693,15 @@ jx_acc: mov     [g_jit_sa], rcx
         call    jx_rm
         mov     r9, 0
         call    .doop
+        ; 写回必须是 mov [A], rax —— rax 里已经是算完的结果。
+        ; 这里曾经发的是 add/sub，等于把运算做了第二遍：
+        ;   mul A,B（A 在内存）变成 A = A + A*B，sub 变成 A = A - (A-B)。
+        ; 寄存器池按频次挑最热的 7 个槽，小基准里 A 几乎总在寄存器上，
+        ; 这条内存路径根本走不到；矩阵乘的临时槽频繁落内存才把它挖出来。
         xor     r9, r9
         mov     ecx, dword [g_jit_aval]
-        mov     r10b, 0x01              ; add [A], rax
-        cmp     r15, 2
-        je      .st2
-        mov     r10b, 0x29              ; sub [A], rax
-        cmp     r15, 1
-        je      .st2
-        mov     r10b, 0x01
-.st2:   call    jx_rm
+        mov     r10b, 0x89              ; mov [A], rax
+        call    jx_rm
         ret
 .areg:  mov     r9, [g_jit_aval]
         call    .doop
@@ -737,9 +765,13 @@ jx_ecx_imm:
         mov     r8d, ecx
         jmp     je_d
 
-; and rcx, r12   （4D 21 E1）
+; and rcx, r12
+; REX.W|R = 0x4C, NOT 0x4D: the B bit extends the rm field, and rm here
+; is rcx (not r9). With 0x4D the CPU executes `and r9, r12`, i.e. it
+; masks the step counter instead of the address -- that is exactly the
+; "steps short by a multiple of 65536" bug, and it cost ~5%% as well.
 jx_maskrcx:
-        mov     r8d, 0x4D
+        mov     r8d, 0x4C
         call    je_b
         mov     r8d, 0x21
         call    je_b
@@ -832,14 +864,10 @@ v_jit_compile:
         call    v_jit_fail
         jmp     .out
 .cok:   call    v_jit_mark
-        ; 块内死存储消除（DSE）写过一版，实测在所有用例上消掉 0 格：
-        ; 编译器生成的「搬运用临时槽」几乎都紧挨着条件跳转落点，
-        ; 保守规则一遇到落点就必须放弃；放宽到允许跨落点则需要支配分析。
-        ; 所以这里不装 DSE，宁可少消，不可错消。
-        ; call    v_jit_dce
-        ;  ^ 仍停用：跨跳转落点消格不安全。被消掉的 ldi 不再写槽，
-        ;    从落点进入的路径会读到旧值（core.vy 因此算错）。
-        ;    那需要支配分析。
+        ; 块内死存储消除：只消「块内被重写、且期间没人真正读过」的 ldi。
+        ; 可折的读（条件跳转的 B 操作数）不算真读；越过落点后常量表被
+        ; 清空，可折读退化成真读，由 xarr 标记处理；跳转逃逸用 qnext 判。
+        call    v_jit_dce
         mov     rax, [g_jit_code]
         test    rax, rax
         jnz     .havepg
@@ -858,6 +886,17 @@ v_jit_compile:
 
         ; ---- 序言 ----
         mov     [g_jit_cur], rbp
+        ; r14 = program memory base = 3rd argument (r8).
+        ; Must be captured FIRST: r8 is itself in the register pool
+        ; (g_jit_pool), so loading pinned slots below would clobber it.
+        ; Not baked in as mov r14, imm64: under -shared=N every user
+        ; needs its own scratch, so the caller picks the base.
+        mov     r8d, 0x4D               ; mov r14, r8
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xC6
+        call    je_b
         mov     r8d, 0x48               ; mov rdi, rcx
         call    je_b
         mov     r8d, 0x89
@@ -890,13 +929,6 @@ v_jit_compile:
 .pren:  inc     r13
         jmp     .pre
 .pred:
-        ; mov r14, <g_scratch>   —— 程序内存基址
-        mov     r8d, 0x49
-        call    je_b
-        mov     r8d, 0xBE               ; mov r14, imm64
-        call    je_b
-        mov     r8, [g_scratch]
-        call    je_q
         ; mov r12, SCRATCH_W-1   —— 环形下标掩码
         mov     r8d, 0x49
         call    je_b
@@ -904,6 +936,9 @@ v_jit_compile:
         call    je_b
         mov     r8, SCRATCH_W-1
         call    je_q
+        ; 入口预算闸：只在进内核时查一次，
+        ; 不再放在热回边上。
+        call    jx_gate
         mov     rcx, [g_jit_start]
         call    jx_flush
         call    je_jmp
@@ -1026,7 +1061,9 @@ v_jit_compile:
         cmp     rcx, r13
         ja      .jfw
         call    jx_flush
-        call    jx_gate
+        ; 回边不再每轮查预算：那是 8 条指令的热循环里的两条
+        ; 纯开销，而预算值 20 亿几乎不可能在一次内核调用内触发。
+        ; 改成入口检一次（见序言）。
         mov     rcx, [r14+C_NEXT]
         call    je_jmp
         inc     r13
@@ -1235,7 +1272,6 @@ v_jit_compile:
         cmp     rcx, r13
         ja      .cj2
         call    jx_flush
-        call    jx_gate
         mov     rcx, [r14+C_NEXT]
         call    jx_uncond_to
         inc     r13
@@ -1466,6 +1502,8 @@ v_jit_compile:
         mov     rcx, rax
         mov     r9, 1
         call    jx_gslot                ; mov rcx, Ridx
+        cmp     qword [g_jit_sb], 0
+        je      .ldax_mask
         mov     r8d, 0x48               ; add rcx, base
         call    je_b
         mov     r8d, 0x81
@@ -1474,6 +1512,7 @@ v_jit_compile:
         call    je_b
         mov     r8d, dword [g_jit_sb]
         call    je_d
+.ldax_mask:
         call    jx_maskrcx
         call    jx_memload
         mov     rcx, [r14+C_A]
@@ -1483,6 +1522,21 @@ v_jit_compile:
 
 ; stax A, (base<<32|idx) : mem[base + Ridx] = A
 .c_stax:
+        ; 顺序很关键：先取源值，再算地址。
+        ; jx_gslot 装载源值时若源不在寄存器池里，会用 `mov ecx, edx`
+        ; （jx_rm 的地址寄存器是 rcx）；反过来先算地址就会被它毁掉，
+        ; 结果写进 scratch[槽号] 而不是数组元素。
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A -> 源值
+        ; jx_gslot: rax=1 表示源在寄存器 rdx，rax=0 表示源已在 rax 里。
+        ; 记下源寄存器，因为下一步算地址会毁掉 rax 与 rcx。
+        mov     r11, 0
+        test    rax, rax
+        jz      .stax_sv
+        mov     r11, rdx
+.stax_sv:
+        mov     [g_jit_stax_v], r11
         mov     rax, [r14+C_B]
         mov     rcx, rax
         shr     rcx, 32
@@ -1491,6 +1545,10 @@ v_jit_compile:
         mov     rcx, rax
         mov     r9, 1
         call    jx_gslot                ; mov rcx, Ridx
+        ; 基址为 0 时不发 add：数组 A/B 各自从 0 和 N 开始，A 的基址
+        ; 恒为 0，那条 `add rcx, 0` 是每元素白交的一条。
+        cmp     qword [g_jit_sb], 0
+        je      .stax_mask
         mov     r8d, 0x48
         call    je_b
         mov     r8d, 0x81
@@ -1499,11 +1557,23 @@ v_jit_compile:
         call    je_b
         mov     r8d, dword [g_jit_sb]
         call    je_d
+.stax_mask:
         call    jx_maskrcx
-        mov     rcx, [r14+C_A]
-        xor     r9, r9
-        call    jx_gslot                ; mov rax, A（放在最后，避免被 rcx 计算冲掉）
-        call    jx_memstore             ; 但 store 源是 rax，已在上一步被覆盖
+        ; jx_memstore 的源固定是 rax，源若在别的寄存器就搬回来
+        mov     r11, [g_jit_stax_v]
+        test    r11, r11
+        jz      .stax_go
+        mov     r8d, 0x48               ; mov rax, rN
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xC0
+        mov     eax, r11d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+.stax_go:
+        call    jx_memstore             ; mov [r14+rcx*8], rax
         jmp     .plain
 
 ;----------------- div A, B : A = A / B（除 0 得 0）
@@ -1897,8 +1967,12 @@ v_jit_compile:
         sub     rax, [g_jit_start]
         mov     [g_jit_ncells], rax
 
+        ; 交给 VirtualProtect 的长度必须是「代码字节数」。
+        ; 原来传的是上面算出的 ncells（格数），于是代码一旦跨过一页
+        ; （4096 字节）就会执行到没有 PAGEEXECUTE 的页上。
         mov     rcx, rbp
-        mov     rdx, rax
+        mov     rdx, [g_jit_used]
+        add     rdx, 64
         mov     r8d, 0x20
         lea     r9, [g_jit_t0]
         call    [k_VirtualProtect]
@@ -2048,250 +2122,472 @@ v_kill_a:
 ;  遇到跳转落点必须停：别的路径可能从那里进来，那时槽 10 里不是这
 ;  个常量。
 ;---------------------------------------------------------------------
+;  块内死存储消除：把「装临时常量」的 ldi 消掉
+;
+;  编译器写出来的格子表长这样：
+;
+;      ldi 10, 20      ; 常量装进临时槽
+;      lt  3, 10       ; 拿它当比较右操作数
+;      ...
+;      ldi 10, 50      ; 同一个临时槽换个常量
+;      lt  3, 10
+;
+;  槽 10 被读很多次，所以「只读一次」判定会全部落空。真正的规则是块内
+;  前向传播：一条 ldi 写进去的值，如果在被下一次重写之前从来没被真正
+;  读走，这条 ldi 就是死代码。
+;
+;  ---- 为什么「可折的读」不算读 ----
+;
+;  代码生成侧对条件跳转的 B 操作数会折成立即数（v_kget），生成的机器码
+;  根本不碰那个槽。所以只要常量表里还留着这个值，读就不消耗寄存器/内存
+;  里的内容，ldi 就可以安全消失。
+;
+;  ---- 四条作废条件 ----
+;
+;  ① 不可折的读：A 位永远不可折（代码生成只在 B 位折），TTRUE 位也不可
+;     折。这类读真的会去读槽，候选立刻作废。
+;
+;  ② 跨过落点之后再出现的可折读：每到一个跳转落点，代码生成会 v_kclear
+;     清空整张常量表，此后本格的 B 读不再折成立即数、而是真去读槽。
+;     所以候选越过落点后，可折读要按不可折读处理（xarr 标记）。
+;     注意：越过落点本身不判死——落点之后只要没人读这个槽，候选仍然
+;     是死代码。biz 的 ldi 10,20 后面紧跟的 maddi 就是落点，但它不读 10。
+;
+;  ③ 跳转逃逸：候选从 p 出生，q 是 p 之后最近一次写同一个槽的格号
+;     （q = 结算点）。若 (p, q) 内有任何格的控制转移能跳到 q 之后，
+;     那条路径永远不会执行 q,槽里的旧值会活到 q 后面被读走。
+;     所以 maxsucc(c) > q 就作废。
+;
+;  ④ 没有结算点：q = 0（此后没人再写这个槽），或者 q 出了编译区间。
+;     这两种情况都不能证明候选死掉，不结算。
+;
+;  单遍线性扫描 + 一遍倒扫求 q：n 格只走两遍。旧实现是「每条 ldi 往后
+;  重扫到块尾」，O(n^2)，dot 的 16021 格要重扫出 2.5 亿次比较，编译成本
+;  远超收益。
+;
+;    pend2[s] = 该槽在飞的 ldi 格号（-1 = 无）
+;    badin[s] = 该候选已被证明有用（不可折读 / 跨落点读 / 跳转逃逸）
+;    xarr[s]  = 该候选已经越过至少一个落点（常量表已被清空）
+;---------------------------------------------------------------------
 v_jit_dce:
         push    rbx
+        push    rbp
+        push    rsi
+        push    rdi
         push    r12
         push    r13
         push    r14
         push    r15
-        sub     rsp, 0x20
+        sub     rsp, 0x28
 
         mov     r12, [g_hl_n]
+        cmp     r12, JIT_MAXLOOP
+        jbe     .nn
+        mov     r12, JIT_MAXLOOP
+.nn:
         mov     rbx, [g_state+G_CELLS]
 
+        ; ---- 清表 ----
         xor     rcx, rcx
 .czd:   cmp     rcx, JIT_MAXLOOP
         jae     .czdd
         mov     qword [g_jit_dead+rcx*8], 0
+        mov     qword [g_jit_qnext+rcx*8], 0
         inc     rcx
         jmp     .czd
-.czdd:
+.czdd:  xor     rcx, rcx
+.cz2:   cmp     rcx, JIT_NSLOT
+        jae     .cz2d
+        mov     qword [g_jit_pend2+rcx*8], -1
+        mov     qword [g_jit_badin+rcx*8], 0
+        mov     qword [g_jit_xarr+rcx*8], 0
+        mov     qword [g_jit_nw+rcx*8], 0
+        inc     rcx
+        jmp     .cz2
+.cz2d:
 
-        xor     r13, r13
-.ds:    cmp     r13, r12
-        jae     .dsd
+        ;-----------------------------------------------------------------
+        ;  倒扫：qnext[c] = c 之后最近一次「写 A 位」的格号（0 = 没有）
+        ;-----------------------------------------------------------------
+        mov     r13, r12
+.bk:    test    r13, r13
+        jz      .bkd
+        dec     r13
         mov     r14, r13
         shl     r14, 6
         add     r14, rbx
-        cmp     qword [r14+C_OP], OP_LDI
-        jne     .dnext
-        inc     qword [g_jit_cand]
-        cmp     qword [g_jit_target+r13*8], 0
-        jne     .dnext                  ; 落点不消（别的路径也用它）
-        inc     qword [g_jit_cand2]
-        mov     rcx, [r14+C_A]          ; T
+        mov     rax, [r14+C_OP]
+        mov     [g_jit_ccop], rax
+        cmp     rax, OP_LDI
+        jne     .bkupd
+        mov     rcx, [r14+C_A]
         cmp     rcx, JIT_NSLOT
-        jae     .dnext
-        mov     rdx, [r14+C_B]          ; K
+        jae     .bkupd
+        mov     rdx, [g_jit_nw+rcx*8]
+        mov     [g_jit_qnext+r13*8], rdx
+.bkupd: mov     rax, [g_jit_ccop]
+        call    .is_writer
+        test    rax, rax
+        jz      .bkn
+        mov     rcx, [r14+C_A]
+        cmp     rcx, JIT_NSLOT
+        jae     .bkn
+        mov     [g_jit_nw+rcx*8], r13
+.bkn:   jmp     .bk
+.bkd:
+
+        ;-----------------------------------------------------------------
+        ;  正扫
+        ;-----------------------------------------------------------------
+        mov     r13, [g_jit_start]
+.fs:    cmp     r13, r12
+        jae     .fsd
+        cmp     r13, [g_jit_end]
+        jae     .fsd
+        mov     r14, r13
+        shl     r14, 6
+        add     r14, rbx
+        mov     rax, [r14+C_OP]
+        mov     [g_jit_ccop], rax
+
+        ; ---- maxsucc -> rbp
+        mov     rbp, [r14+C_NEXT]
+        cmp     rax, OP_JZ
+        je      .br
+        cmp     rax, OP_JNZ
+        je      .br
+        cmp     rax, OP_LT
+        je      .br
+        cmp     rax, OP_HALT
+        jne     .ms1
+        xor     ebp, ebp
+        jmp     .ms1
+.br:    mov     rdx, [r14+C_TTRUE]
+        cmp     rdx, rbp
+        jbe     .br2
+        mov     rbp, rdx
+.br2:   mov     rdx, [r14+C_TFALSE]
+        cmp     rdx, rbp
+        jbe     .ms1
+        mov     rbp, rdx
+.ms1:
+        ; ---- 动态/上下文切换类：目标不可预测，候选全灭
+        cmp     qword [g_jit_ccop], OP_JMPI
+        je      .kill
+        cmp     qword [g_jit_ccop], OP_HALT
+        je      .kill
+        cmp     qword [g_jit_ccop], OP_SAVE
+        je      .kill
+        cmp     qword [g_jit_ccop], OP_EMIT
+        je      .kill
+        cmp     qword [g_jit_ccop], OP_PATCH
+        jne     .ntg
+.kill:  call    .kill_all
+        jmp     .dnext
+
+.ntg:   ; ---- 落点：常量表被清空，在飞候选标记「跨过落点」
+        cmp     r13, JIT_MAXLOOP
+        jae     .esc
+        cmp     qword [g_jit_target+r13*8], 0
+        je      .esc
+        xor     rcx, rcx
+.tg:    cmp     rcx, JIT_NSLOT
+        jae     .esc
+        cmp     qword [g_jit_pend2+rcx*8], -1
+        je      .tgn
+        mov     qword [g_jit_xarr+rcx*8], 1
+.tgn:   inc     rcx
+        jmp     .tg
+
+.esc:   ; ---- 跳转逃逸：能跳到结算点之后的路，让候选活到 q 后面
+        test    rbp, rbp
+        jz      .knott
+        xor     rcx, rcx
+.es:    cmp     rcx, JIT_NSLOT
+        jae     .knott
+        mov     rdx, [g_jit_pend2+rcx*8]
+        cmp     rdx, -1
+        je      .esn
+        mov     rax, [g_jit_qnext+rdx*8]
+        test    rax, rax
+        jz      .esbad
+        cmp     rax, r13
+        je      .esn                    ; 本格就是结算点：它自己会覆盖旧值
+        cmp     rbp, rax
+        jbe     .esn
+.esbad: mov     qword [g_jit_badin+rcx*8], 1
+.esn:   inc     rcx
+        jmp     .es
+
+.knott:
+        ; ---- A 位：先读后写或纯写
+        mov     rax, [g_jit_ccop]
+        call    .is_writer
+        test    rax, rax
+        jz      .rd_a
+        mov     rcx, [r14+C_A]
+        cmp     rcx, JIT_NSLOT
+        jae     .rd_a
+        mov     r15, rcx
+        mov     rax, [g_jit_ccop]
+        call    .a_also_src
+        test    rax, rax
+        jz      .wr_settle
+        cmp     qword [g_jit_pend2+r15*8], -1
+        je      .wr_settle
+        mov     qword [g_jit_badin+r15*8], 1
+.wr_settle:
+        mov     rdx, [g_jit_pend2+r15*8]
+        cmp     rdx, -1
+        je      .wr_new
+        cmp     qword [g_jit_badin+r15*8], 0
+        jne     .wr_new
+        cmp     qword [g_jit_qnext+rdx*8], r13
+        jne     .wr_new
+        mov     qword [g_jit_dead+rdx*8], 1
+        inc     qword [g_jit_ndead]
+.wr_new:
+        mov     qword [g_jit_pend2+r15*8], -1
+        mov     qword [g_jit_badin+r15*8], 0
+        mov     qword [g_jit_xarr+r15*8], 0
+        cmp     qword [g_jit_ccop], OP_LDI
+        jne     .rd_a
+        mov     rdx, [r14+C_B]
         movsxd  rax, edx
         cmp     rax, rdx
-        jne     .dnext                  ; 放不进 imm32
+        jne     .rd_a                  ; 放不进 imm32，读侧折不了
+        mov     [g_jit_pend2+r15*8], r13
+        inc     qword [g_jit_cand]
 
-        ; 往下扫，直到 ① T 被写 ② 跨落点后又读到 T ③ 走到表尾
-        mov     [g_jit_sa], rcx         ; T
-        mov     [g_jit_sb], rdx         ; K
-        mov     qword [g_jit_crossed], 0
-        lea     r15, [r13+1]
-.scan:  cmp     r15, r12
-        jae     .kill                   ; 扫到表尾都没人重写：可消
-        cmp     qword [g_jit_target+r15*8], 0
-        je      .sc2
-        ; 落点：从这里还可能从别处进来。跨过它之后就不再传播，
-        ; 但只要此后没有读 T，这条 ldi 仍然是死代码。
-        mov     qword [g_jit_crossed], 1
-.sc2:   mov     rax, r15
-        shl     rax, 6
-        add     rax, rbx
-        mov     rcx, [g_jit_sa]
-        mov     rdx, [rax+C_OP]
-        mov     [g_jit_ccop], rdx       ; 保住操作码：两个 call 都会冲掉 rdx
+.rd_a:  ; ---- A 位读（永远不可折）
+        mov     rax, [g_jit_ccop]
+        call    .reads_a
+        test    rax, rax
+        jz      .rd_b
+        mov     rcx, [r14+C_A]
+        call    .mark_bad
 
-        ; 这一格会不会写 T？
-        call    .writes_t
+.rd_b:  ; ---- B 位读（比较类可折）
+        mov     rax, [g_jit_ccop]
+        call    .reads_b
         test    rax, rax
-        jnz     .kill                   ; 被重写：本段结束。中间都能吃立即数 -> 可消
-        ; 这一格读 T 吗？读了就必须能吃立即数
-        call    .reads_t
+        jz      .rd_t
+        mov     rcx, [r14+C_B]
+        mov     rax, [g_jit_ccop]
+        call    .foldable_b
         test    rax, rax
-        jz      .scannext
-        inc     qword [g_jit_traced]
-        ; 跨过落点之后才读到 T：不同入口的值可能不同，放弃
-        cmp     qword [g_jit_crossed], 0
-        jne     .crej
-        ; 读 T 的地方：只有 lt/jz/jnz 且 T 在 B 位才接受
-        mov     rdx, [g_jit_ccop]
-        cmp     rdx, OP_LT
-        je      .chkb
-        cmp     rdx, OP_JZ
-        je      .chkb
-        cmp     rdx, OP_JNZ
-        je      .chkb
-.crej:  inc     qword [g_jit_rej2]
-        mov     [g_jit_rejcell], r15
-        jmp     .keep                    ; 别的读取形式 —— 放弃
-.chkb:  mov     rax, r15
-        shl     rax, 6
-        add     rax, rbx
-        mov     rcx, [g_jit_sa]
-        cmp     qword [rax+C_B], rcx
-        jne     .keep                   ; T 不在 B 位：放弃
-.scannext:
-        inc     r15
-        jmp     .scan
-.kill:  mov     qword [g_jit_dead+r13*8], 1
-        inc     qword [g_jit_ndead]
-.keep:
+        jz      .rd_b_bad
+        cmp     rcx, JIT_NSLOT
+        jae     .rd_t
+        cmp     qword [g_jit_pend2+rcx*8], -1
+        je      .rd_t
+        cmp     qword [g_jit_xarr+rcx*8], 0
+        jne     .rd_b_bad              ; 跨过落点后不再折，退化成真读
+        jmp     .rd_t
+.rd_b_bad:
+        call    .mark_bad
+
+.rd_t:  ; ---- TTRUE 位读（只有 madd；maddi 的 TTRUE 是立即数）
+        cmp     qword [g_jit_ccop], OP_MADD
+        jne     .dnext
+        mov     rcx, [r14+C_TTRUE]
+        call    .mark_bad
+
 .dnext: inc     r13
-        jmp     .ds
-.dsd:
-        add     rsp, 0x20
+        jmp     .fs
+.fsd:
+        add     rsp, 0x28
         pop     r15
         pop     r14
         pop     r13
         pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbp
         pop     rbx
         ret
 
-; 空格子 cell@[r15] 是否写槽 [g_jit_sa] -> rax=1/0（只用 rax rcx rdx r11）
-.writes_t:
-        mov     rax, r15
-        shl     rax, 6
-        add     rax, rbx
-        mov     rdx, [rax+C_OP]
-        xor     r11, r11
-        cmp     rdx, OP_HALT
-        je      .wt_done
-        cmp     rdx, OP_JMP
-        je      .wt_done
-        cmp     rdx, OP_OUT
-        je      .wt_done
-        cmp     rdx, OP_STW
-        je      .wt_done
-        cmp     rdx, OP_STA
-        je      .wt_done
-        cmp     rdx, OP_STAX
-        je      .wt_done
-        cmp     rdx, OP_EMIT
-        je      .wt_done
-        cmp     rdx, OP_PATCH
-        je      .wt_done
-        cmp     rdx, OP_SAVE
-        je      .wt_done
-        ; 这些操作码的 A 位是「目的地」
-        cmp     rdx, OP_LDI
-        je      .wt_a
-        cmp     rdx, OP_MOV
-        je      .wt_a
-        cmp     rdx, OP_ADD
-        je      .wt_a
-        cmp     rdx, OP_SUB
-        je      .wt_a
-        cmp     rdx, OP_MUL
-        je      .wt_a
-        cmp     rdx, OP_ADDI
-        je      .wt_a
-        cmp     rdx, OP_MULI
-        je      .wt_a
-        cmp     rdx, OP_INC
-        je      .wt_a
-        cmp     rdx, OP_DEC
-        je      .wt_a
-        cmp     rdx, OP_DIV
-        je      .wt_a
-        cmp     rdx, OP_MOD
-        je      .wt_a
-        cmp     rdx, OP_MODI
-        je      .wt_a
-        cmp     rdx, OP_LDW
-        je      .wt_a
-        cmp     rdx, OP_LDA
-        je      .wt_a
-        cmp     rdx, OP_LDAX
-        je      .wt_a
-        cmp     rdx, OP_LDIN
-        je      .wt_a
-        cmp     rdx, OP_MADD
-        je      .wt_a
-        cmp     rdx, OP_MADDI
-        je      .wt_a
-        jmp     .wt_done
-.wt_a:  mov     rcx, [rax+C_A]
-        cmp     rcx, qword [g_jit_sa]
-        jne     .wt_done
-        mov     r11, 1
-.wt_done:
-        mov     rax, r11
+; 在飞候选全部作废
+.kill_all:
+        xor     rcx, rcx
+.ka:    cmp     rcx, JIT_NSLOT
+        jae     .kad
+        mov     qword [g_jit_pend2+rcx*8], -1
+        mov     qword [g_jit_badin+rcx*8], 0
+        mov     qword [g_jit_xarr+rcx*8], 0
+        inc     rcx
+        jmp     .ka
+.kad:   ret
+
+; rcx = 槽号：该槽出现了真正读走槽值的格
+.mark_bad:
+        cmp     rcx, JIT_NSLOT
+        jae     .mb_ret
+        cmp     qword [g_jit_pend2+rcx*8], -1
+        je      .mb_ret
+        mov     qword [g_jit_badin+rcx*8], 1
+.mb_ret: ret
+
+; rax = 操作码 -> rax = 1 若 A 位是目的地
+.is_writer:
+        cmp     rax, OP_LDI
+        je      .iw_y
+        cmp     rax, OP_MOV
+        je      .iw_y
+        cmp     rax, OP_ADD
+        je      .iw_y
+        cmp     rax, OP_SUB
+        je      .iw_y
+        cmp     rax, OP_MUL
+        je      .iw_y
+        cmp     rax, OP_ADDI
+        je      .iw_y
+        cmp     rax, OP_MULI
+        je      .iw_y
+        cmp     rax, OP_INC
+        je      .iw_y
+        cmp     rax, OP_DEC
+        je      .iw_y
+        cmp     rax, OP_DIV
+        je      .iw_y
+        cmp     rax, OP_MOD
+        je      .iw_y
+        cmp     rax, OP_MODI
+        je      .iw_y
+        cmp     rax, OP_LDW
+        je      .iw_y
+        cmp     rax, OP_LDA
+        je      .iw_y
+        cmp     rax, OP_LDAX
+        je      .iw_y
+        cmp     rax, OP_MADD
+        je      .iw_y
+        cmp     rax, OP_MADDI
+        je      .iw_y
+        xor     eax, eax
+        ret
+.iw_y:  mov     eax, 1
         ret
 
-; 空格子 cell@[r15] 是否读槽 [g_jit_sa] -> rax=1/0（只用 rax rcx rdx）
-.reads_t:
-        mov     rax, r15
-        shl     rax, 6
-        add     rax, rbx
-        mov     rdx, [rax+C_OP]
-        cmp     rdx, OP_LT
-        je      .rt_ab
-        cmp     rdx, OP_JZ
-        je      .rt_ab
-        cmp     rdx, OP_JNZ
-        je      .rt_ab
-        cmp     rdx, OP_ADD
-        je      .rt_ab
-        cmp     rdx, OP_SUB
-        je      .rt_ab
-        cmp     rdx, OP_MUL
-        je      .rt_ab
-        cmp     rdx, OP_MOV
-        je      .rt_b
-        cmp     rdx, OP_STW
-        je      .rt_b
-        cmp     rdx, OP_MADD
-        je      .rt_abc
-        cmp     rdx, OP_STA
-        je      .rt_a
-        cmp     rdx, OP_ADDI
-        je      .rt_a
-        cmp     rdx, OP_MULI
-        je      .rt_a
-        cmp     rdx, OP_OUT
-        je      .rt_a
-        cmp     rdx, OP_JMP
-        je      .rt_no
-        cmp     rdx, OP_HALT
-        je      .rt_no
-        ; 不认识的操作码一律当作「读」——宁可少消，不可错消
-        jmp     .rt_yes
-.rt_no: xor     eax, eax
-        ret
-.rt_ab: mov     rcx, [g_jit_sa]
-        cmp     qword [rax+C_A], rcx
-        je      .rt_yes
-        cmp     qword [rax+C_B], rcx
-        je      .rt_yes
+; rax = 操作码 -> rax = 1 若 A 位同时是源（先读后写）
+;
+; 漏掉任何一个都会把 A 的初始值当成死代码消掉。adDi/muli/modi 曾经
+; 就漏在这里：core.vy 的 ldi 5,4 后面紧跟 muli 5，于是初始值被消，
+; 整个 LCG 链算错。
+.a_also_src:
+        cmp     rax, OP_ADD
+        je      .as_y
+        cmp     rax, OP_SUB
+        je      .as_y
+        cmp     rax, OP_MUL
+        je      .as_y
+        cmp     rax, OP_DIV
+        je      .as_y
+        cmp     rax, OP_MOD
+        je      .as_y
+        cmp     rax, OP_ADDI
+        je      .as_y
+        cmp     rax, OP_MULI
+        je      .as_y
+        cmp     rax, OP_MODI
+        je      .as_y
+        cmp     rax, OP_MADD
+        je      .as_y
+        cmp     rax, OP_MADDI
+        je      .as_y
+        cmp     rax, OP_INC
+        je      .as_y
+        cmp     rax, OP_DEC
+        je      .as_y
         xor     eax, eax
         ret
-.rt_a:  mov     rcx, [g_jit_sa]
-        cmp     qword [rax+C_A], rcx
-        je      .rt_yes
+.as_y:  mov     eax, 1
+        ret
+
+; rax = 操作码 -> rax = 1 若读 A 位。
+; stw/ldiw 的 A 位是地址槽（jx_gslot 真的会读它），算读。
+.reads_a:
+        cmp     rax, OP_LT
+        je      .ra_y
+        cmp     rax, OP_JZ
+        je      .ra_y
+        cmp     rax, OP_JNZ
+        je      .ra_y
+        cmp     rax, OP_ADD
+        je      .ra_y
+        cmp     rax, OP_SUB
+        je      .ra_y
+        cmp     rax, OP_MUL
+        je      .ra_y
+        cmp     rax, OP_DIV
+        je      .ra_y
+        cmp     rax, OP_MOD
+        je      .ra_y
+        cmp     rax, OP_MADD
+        je      .ra_y
+        cmp     rax, OP_INC
+        je      .ra_y
+        cmp     rax, OP_DEC
+        je      .ra_y
+        cmp     rax, OP_STA
+        je      .ra_y
+        cmp     rax, OP_STAX
+        je      .ra_y
+        cmp     rax, OP_STW
+        je      .ra_y
+        cmp     rax, OP_LDIW
+        je      .ra_y
+        cmp     rax, OP_OUT
+        je      .ra_y
         xor     eax, eax
         ret
-.rt_b:  mov     rcx, [g_jit_sa]
-        cmp     qword [rax+C_B], rcx
-        je      .rt_yes
+.ra_y:  mov     eax, 1
+        ret
+
+; rax = 操作码 -> rax = 1 若读 B 位。
+; lda/sta 的 B 是编译期地址常数、ldax/stax 的 B 是 base<<32|idx、
+; ldiw 的 B 是立即数，都不是槽号，不在此列。
+.reads_b:
+        cmp     rax, OP_LT
+        je      .rb_y
+        cmp     rax, OP_JZ
+        je      .rb_y
+        cmp     rax, OP_JNZ
+        je      .rb_y
+        cmp     rax, OP_ADD
+        je      .rb_y
+        cmp     rax, OP_SUB
+        je      .rb_y
+        cmp     rax, OP_MUL
+        je      .rb_y
+        cmp     rax, OP_DIV
+        je      .rb_y
+        cmp     rax, OP_MOD
+        je      .rb_y
+        cmp     rax, OP_MOV
+        je      .rb_y
+        cmp     rax, OP_MADD
+        je      .rb_y
+        cmp     rax, OP_LDW
+        je      .rb_y
+        cmp     rax, OP_STW
+        je      .rb_y
         xor     eax, eax
         ret
-.rt_abc:
-        mov     rcx, [g_jit_sa]
-        cmp     qword [rax+C_A], rcx
-        je      .rt_yes
-        cmp     qword [rax+C_B], rcx
-        je      .rt_yes
-        cmp     qword [rax+C_TTRUE], rcx
-        je      .rt_yes
+.rb_y:  mov     eax, 1
+        ret
+
+; rax = 操作码 -> rax = 1 若 B 位的读能吃立即数（只有融合比较类）
+.foldable_b:
+        cmp     rax, OP_LT
+        je      .fb_y
+        cmp     rax, OP_JZ
+        je      .fb_y
+        cmp     rax, OP_JNZ
+        je      .fb_y
         xor     eax, eax
         ret
-.rt_yes:
-        mov     eax, 1
+.fb_y:  mov     eax, 1
         ret
 
 ;---------------------------------------------------------------------
@@ -2455,6 +2751,7 @@ v_jit_run:
         mov     [rsp+0x18], rax
         mov     rcx, [g_state+G_SLOTBASE]
         mov     rdx, [g_state+G_OUTBUF]
+        mov     r8, [g_scratch]
         call    qword [g_jit_code]
         mov     [g_jit_res], rax
         call    v_tsc
@@ -2479,6 +2776,35 @@ v_jit_run:
 ;---------------------------------------------------------------------
 ;  打印一次特化结果
 ;---------------------------------------------------------------------
+;---------------------------------------------------------------------
+;  -dumpcode: 把生成的机器码写到文件，供 objdump 核对
+;---------------------------------------------------------------------
+v_jit_dumpfile:
+        push    rbx
+        sub     rsp, 0x60
+        lea     rcx, [s_dumppath]
+        mov     edx, 40000000h
+        mov     r8d, 2
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], 2
+        mov     qword [rsp+0x28], 80h
+        mov     qword [rsp+0x30], 2
+        call    [k_CreateFileA]
+        cmp     rax, -1
+        je      .dd
+        mov     rbx, rax
+        mov     rcx, rbx
+        mov     rdx, [g_jit_code]
+        mov     r8, [g_jit_used]
+        lea     r9, [rsp+0x40]
+        mov     qword [rsp+0x20], 0
+        call    [k_WriteFile]
+        mov     rcx, rbx
+        call    [k_CloseHandle]
+.dd:    add     rsp, 0x60
+        pop     rbx
+        ret
+
 v_jit_report:
         push    rbx
         sub     rsp, 0x20
@@ -2499,7 +2825,7 @@ v_jit_report:
         mov     rdx, [g_jit_ndead]
         call    v_kv
         lea     rcx, [s_k_jitcd]
-        mov     rdx, [g_jit_cand2]
+        mov     rdx, [g_jit_cand]
         call    v_kv
         lea     rcx, [s_k_r1]
         mov     rdx, [g_jit_rej1]
@@ -2516,7 +2842,27 @@ v_jit_report:
         lea     rcx, [s_k_jitrg]
         mov     rdx, [g_jit_t1]
         call    v_kv
-        jmp     .out
+        ; 内核自身的时间与编译/初始化时间分开报，否则「每格多少
+        ; 纳秒」会被一次性编译成本带偏（大表尤其明显）。
+        lea     rcx, [s_k_jitr]
+        mov     rdx, [g_jit_runs]
+        call    v_kv
+        lea     rcx, [s_k_jitcyc]
+        mov     rdx, [g_jit_cyc]
+        call    v_kv
+        mov     rax, [g_jit_cyc]
+        test    rax, rax
+        jz      .nout
+        mov     rcx, 1000000000
+        mul     rcx                     ; 纳秒 = cycles * 1e9 / tsc_hz
+        mov     rcx, [g_state+G_TSC_HZ]
+        test    rcx, rcx
+        jz      .nout
+        div     rcx
+        lea     rcx, [s_k_jitns]
+        mov     rdx, rax
+        call    v_kv
+.nout: jmp     .out
 .no:    lea     rcx, [s_jit_fb]
         call    v_puts
         mov     rax, [g_jit_why]
