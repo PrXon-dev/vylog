@@ -952,10 +952,24 @@ hl_atom:
         je      .regv
         cmp     byte [rsi], '['
         je      .idx
+        ; 数组名作为右值 = 它的基址。没有这条，
+        ; 数组就无法传给库（库只能接收一个存在槽里的基址）。
+        cmp     qword [rbx+HL_KIND], KIND_ARRAY
+        je      .arrbase
+        cmp     qword [rbx+HL_KIND], KIND_U8
+        je      .arrbase
+        cmp     qword [rbx+HL_KIND], KIND_BIT
+        je      .arrbase
         cmp     qword [rbx+HL_KIND], KIND_SCALAR
         jne     .notsca
         ; 标量读：变量名就是地址常数，一格 lda 直接读
         mov     rcx, OP_LDA
+        mov     r8, r12
+        mov     r9, [rbx+HL_ADDR]
+        call    hl_emit
+        jmp     .out
+.arrbase: ; 数组名当值：发一条 ldi，值就是基址
+        mov     rcx, OP_LDI
         mov     r8, r12
         mov     r9, [rbx+HL_ADDR]
         call    hl_emit
