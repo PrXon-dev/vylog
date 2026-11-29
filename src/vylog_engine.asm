@@ -183,7 +183,7 @@ h_jmp:
         mov     qword [rbp+TC_JHOT], 0
         mov     [g_hot_start], rax
         lea     rdx, [r15+1]
-        mov     [g_hot_end], rdx
+        call    v_hot_end
         inc     r14
         mov     r15, rax
         mov     qword [rsp], 5
@@ -268,7 +268,7 @@ h_lt:
         mov     qword [rbp+TC_JHOT], 0
         mov     [g_hot_start], rax
         lea     rdx, [r15+1]
-        mov     [g_hot_end], rdx
+        call    v_hot_end
         inc     r14
         mov     r15, rax
         mov     qword [rsp], 5
@@ -542,13 +542,32 @@ h_patch:
 ; 原生代码。这里只记数、只置标志，不编译——编译要重写代码页，必须等到
 ; 主循环退出来之后才能动手（见 vwalk 的返回原因 5）。
 h_jmpi:
-        ; jmpi 不做特化触发。「连续两次跳到同一格」并不能界定一段可编译的
-        ; 连续区间：它跨生成块与静态表，编译出来只会每轮退场一次。
-        ; 这类程序的回边由静态表里的 jmp/lt 认出来（那是连续的），
-        ; 编好的那段遇到 jmpi 时按出口退场，交给解释器跑生成块。
+        ; jmpi 是「跳进运行期生成区」的唯一入口，也是生成区里密排块
+        ; （gen14 那种 14 条 addi + 一条回边 = 1.21 格/工作项）的循环起点。
+        ; 所以它必须能触发特化：同一个目标被连续跳进来 JIT_HOT 次，
+        ; 就把 [目标, 生成区末尾) 整段编成原生码。
+        ;
+        ; 区间终点由 v_hot_end 延伸进生成区；起点就是目标格本身。
+        ; 生成区里的回边（lt 的真分支指回块首）必须被 hasloop 认出来，
+        ; 否则 jit_compile 会以 why1 拒绝——那是 v_jit_hasloop 的事。
         mov     rax, [rdi+C_A]
         mov     rax, [rbx+rax*8]        ; 目标格号
+        cmp     qword [g_hot_off], 0
+        jne     .plain
+        mov     rdx, [rbp+TC_JHOT]
+        inc     rdx
+        mov     [rbp+TC_JHOT], rdx
+        cmp     rdx, JIT_HOT
+        jb      .plain
+        mov     qword [rbp+TC_JHOT], 0
+        mov     [g_hot_start], rax
+        lea     rdx, [r15+1]
+        call    v_hot_end
         inc     r14
+        mov     r15, rax
+        mov     qword [rsp], 5
+        jmp     vw_out
+.plain: inc     r14
         jmp     v_dispatch
 
 ;=====================================================================
@@ -561,6 +580,36 @@ h_jmpi:
 ;        rdx = steps executed
 ;        rcx = stop cell
 ;=====================================================================
+;---------------------------------------------------------------------
+;  热区间终点的计算：rdx = 回边格 + 1（调用方给的静态区间上界）
+;  -> 返回 rdx = 实际编译上界（含生成区）
+;
+;  为什么要含生成区：emit 出来的格子落在静态表之后（g_hl_n .. g_hl_n+genn），
+;  是 jmpi 的跳转目标。静态表里的回边（lt/jmp 跳回自己）只覆盖循环头...
+;  回边格这一段，生成区在它外面；不并进来的话内核每轮都会在 jmpi 处退场，
+;  生成区那段「1.21 格/工作项」的密排块永远享受不到原生码。
+;
+;  只在「已经生成了格子」时延伸，纯静态程序的热区间保持原样。
+;---------------------------------------------------------------------
+v_hot_end:
+        push    rbx
+        push    rcx
+        push    r8
+        mov     rbx, rbp                ; 当前核的上下文
+        mov     rcx, [rbx+TC_GENN]
+        test    rcx, rcx
+        jz      .done                   ; 没有生成区：保持原上界
+        mov     r8, [rbx+TC_GENB]
+        add     r8, rcx                 ; 生成区末尾（不含）
+        cmp     r8, rdx
+        jbe     .done                   ; 生成区已经在区间内
+        mov     rdx, r8
+.done:  mov     [g_hot_end], rdx
+        pop     r8
+        pop     rcx
+        pop     rbx
+        ret
+
 v_walk:
         push    rbx
         push    rbp
@@ -701,7 +750,7 @@ v_dispatch:
         mov     qword [rbp+TC_JHOT], 0
         mov     [g_hot_start], rax
         lea     rdx, [r15+1]
-        mov     [g_hot_end], rdx
+        call    v_hot_end
         inc     r14
         mov     r15, rax
         mov     qword [rsp], 5

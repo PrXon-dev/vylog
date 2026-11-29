@@ -805,10 +805,18 @@ v_cmdline:
         je      .fastarg
         cmp     al, 's'                ; -shared=N：多用户共用一个进程
         je      .shared
+        cmp     al, 'h'                ; -hotoff：关掉生成区热特化
+        je      .hotoff
+        cmp     al, 'd'                ; -dumpcode：把生成的原生码写 .jxcode
+        je      .dumpcode
         jmp     .skiparg
 .lowmem: mov    qword [g_lowmem], 1
         jmp     .skiparg
 .nocomp: mov    qword [g_nocomp], 1
+        jmp     .skiparg
+.hotoff: mov   qword [g_hot_off], 1
+        jmp     .skiparg
+.dumpcode: mov qword [g_dumpcode], 1
         jmp     .skiparg
 .aotarg:; 已由 v_aot_parse 处理。标志不占参数位，所以 r12 回退一格
         dec     r12

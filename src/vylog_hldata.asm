@@ -74,6 +74,7 @@ g_hl_ls         dq HL_MAXDEPTH*5 dup(?)
 
 ; 操作码名（转储用）
 s_k_stop  db '  stop reason',0
+s_hotokn db '  native hot runs',0
 op_names:
         dq o_nop, o_ldi, o_mov, o_add, o_addi
         dq o_sub, o_mul, o_jmp, o_jz, o_jnz

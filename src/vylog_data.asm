@@ -75,11 +75,13 @@ g_hot_bad0      dq -1
 g_hot_bad1      dq -1
 g_hot_badst     dq 0
 g_hot_off       dq 0
+g_dumpcode      dq 0
+g_hot_okn       dq 0
 g_hot_badon     dq 0
 g_hot_lstop     dq 0
 g_hl_lastcell   dq 0
 g_cell_edits    dq 0        ; 格子表被 emit/patch 改写的次数（原生代码据此失效）
-g_jit_stamp     dq 0        ; 编译时的 g_cell_edits
+g_jit_stamp     dq 0
 g_snap_ok       dq 0
 g_snhdr         dq 4 dup(?)
 g_ckbuf         dq 26 dup(?)

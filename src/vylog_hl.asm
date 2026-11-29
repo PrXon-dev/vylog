@@ -2429,18 +2429,44 @@ v_phase_hl:
         call    v_jit_compile
         test    rax, rax
         jz      .jitno
-        mov     rcx, [g_state+G_SLOTBASE]
+        ; 内核可能从区间外的格子出口（jmpi 跳进运行期生成区、patch 改了
+        ; 区间内的格子）。S_JTGT 预置 -1，出口时才会被写成真实格号。
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     qword [rax+S_JTGT*8], -1
+        mov     rcx, rax
         mov     rdx, [g_state+G_OUTBUF]
         mov     r8, [g_scratch]
         call    v_jit_run
         push    r14
         call    v_jit_report
         pop     r14
-        mov     r14, [g_jit_res]        ; 步数
         mov     [g_hl_stop], 0
         mov     rax, [g_state+G_SLOTBASE]
         mov     rcx, [rax+S_OUT*8]      ; 内核把输出游标写回系统槽
         mov     [rbx+TC_OUTN], rcx
+        cmp     qword [rax+S_HALT*8], 0
+        jne     .oneshot_halt
+
+        ; 没有停机：要么内核跑完了整表，要么从某格出口了。
+        mov     rcx, [rax+S_JTGT*8]
+        cmp     rcx, -1
+        jne     .oneshot_resume
+        mov     rcx, [g_jit_end]
+        dec     rcx
+.oneshot_resume:
+        mov     r14, [g_jit_res]        ; 已执行步数
+        mov     r15, rcx
+        ; 表可能被内核改过（patch），热区间一律重算
+        mov     qword [g_hot_steps], 0
+        mov     qword [g_hot_badon], 0
+        mov     qword [g_hot_bad0], -1
+        mov     qword [g_hot_bad1], -1
+        mov     rdx, 2000000000
+        sub     rdx, r14
+        mov     r8, rbx
+        jmp     .hotloop
+.oneshot_halt:
+        mov     r14, [g_jit_res]
         mov     r15, [rax+S_HALTAT*8]
         jmp     .ran
 .jitno: call    v_jit_report
@@ -2500,6 +2526,7 @@ v_phase_hl:
         jmp     .hotno
 
 .hotok:
+        inc     qword [g_hot_okn]
         ; S_JTGT 预置 -1：原生代码若从区间外的格子出口，会把它改成真实格号
         mov     rax, [g_state+G_SLOTBASE]
         mov     qword [rax+S_JTGT*8], -1
@@ -2558,6 +2585,11 @@ v_phase_hl:
         call    v_ns
         mov     [g_hl_ns], rax
 
+        push    r14
+        lea     rcx, [s_hotokn]
+        mov     rdx, [g_hot_okn]
+        call    v_kv
+        pop     r14
         lea     rcx, [s_k_steps]
         mov     rdx, r14
         call    v_kv

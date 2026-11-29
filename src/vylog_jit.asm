@@ -22,7 +22,7 @@
 ;    r9  -> 已执行格数
 ;    rax / rcx / rdx  运算中转
 ;
-;  最热的 9 个槽被钉在 rbx rbp r8 r10 r11 r12 r13 r14 r15 上，
+;  最热的 7 个槽被钉在 rbx rbp r8 r10 r11 r13 r15 上，
 ;  按「使用频次」挑，剩下的槽落在内存 [rdi+slot*8]。
 ;
 ;  这一条是性能的分水岭：槽全在内存时每格要「装载 / 运算 / 存回」
@@ -65,8 +65,14 @@ g_jit_t1        dq 0
 g_jit_t2        dq 0
 g_jit_t3        dq 0
 g_jit_t4        dq 0
+g_jit_t5        dq 0
+g_jit_t6        dq 0
 g_jit_cc        dq 0
 g_jit_pend      dq 0
+g_jit_leaoff    dq 0      ; 最近一条 lea r9,[r9+k] 的立即数字段地址（0 = 无）
+g_jit_leaw      dq 0      ; 该立即数宽度（1 / 4）
+g_jit_leak      dq 0      ; 该 lea 已累计进立即数的格数
+g_jit_leabr     dq 0      ; 该 lea 之后已发过跨块跳转（不能再并）
 g_jit_res       dq 0
 g_jit_ais       dq 0
 g_jit_aval      dq 0
@@ -276,6 +282,82 @@ jx_imulimm:
         mov     r8d, ecx
         jmp     je_d
 
+; imul rax, qword [rdi+disp32], imm32   ->  48 69 87 disp32 imm32
+;   ecx = 位移, edx = 立即数
+; 让「A += B*K」里的 B 直接从内存取，省掉「先 mov rax,[mem]」那一条。
+jx_imulmemimm:
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0x69
+        call    je_b
+        mov     r8d, 0x87
+        call    je_b
+        mov     r8d, ecx
+        call    je_d
+        mov     r8d, edx
+        jmp    je_d
+
+;---------------------------------------------------------------------
+;  lea Rt, [Rt + Rb*k]      k in {2,4,8}
+;
+;  「A += B*k」在 k 是 2/4/8 时本来要两条（imul rax,Rb,k / add Rt,rax），
+;  lea 的缩放变址一条就够，而且不写标志位、不占 imul 端口。
+;  编码：REX.W 8D modrm=0x04 sib=(log2k<<6)|(Rb<<3)|Rt
+;    base 为 rbp 时必须 mod=01 补一个 disp8=0（mod=00 的 rm=101 是 RIP 相对）
+;    index 不能是 rsp —— 池里没有 rsp(4)，但 Rt 作 base 时 rbp 要特判
+;  in: r9 = 目标/累加寄存器, r11 = 乘数源寄存器, r15 = k
+;---------------------------------------------------------------------
+jx_lea_add:
+        ; REX = W | R(dest) | X(index=r11) | B(base=r9)
+        mov     r8d, r9d
+        shr     r8d, 3
+        and     r8d, 1
+        mov     eax, r8d
+        shl     eax, 2
+        or      r8d, eax                ; R |= B（dest 与 base 同寄存器）
+        mov     eax, r11d
+        shr     eax, 3
+        and     eax, 1
+        shl     eax, 1
+        or      r8d, eax                ; | X
+        or      r8d, 0x48
+        call    je_b
+        mov     r8d, 0x8D
+        call    je_b
+        ; modrm: reg = dest，rm = 100(sib)
+        mov     r8d, r9d
+        and     r8d, 7
+        shl     r8d, 3
+        or      r8d, 0x04
+        cmp     r9, 5                   ; base 是 rbp：mod=00 会变成 RIP 相对
+        jne     .lam
+        or      r8d, 0x40
+.lam:   call    je_b
+        ; sib: scale | index<<3 | base
+        mov     r8d, 0
+        cmp     r15, 2
+        jne     .la4
+        mov     r8d, 0x40
+        jmp     .las
+.la4:   cmp     r15, 4
+        jne     .la8
+        mov     r8d, 0x80
+        jmp     .las
+.la8:   mov     r8d, 0xC0
+.las:   mov     eax, r11d
+        and     eax, 7
+        shl     eax, 3
+        or      r8d, eax
+        mov     eax, r9d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+        cmp     r9, 5
+        jne     .lad
+        xor     r8d, r8d                ; disp8 = 0
+        jmp     je_b
+.lad:   ret
+
 ; imul r64, r64     r9 = 目标, r11 = 源
 jx_imulrr:
         call    jx_rexrb
@@ -370,6 +452,7 @@ je_fixadd:
 
 ; jmp rel32；rcx = 目标格号
 je_jmp:
+        mov     qword [g_jit_leabr], 1  ; 跳转之后的 lea 不再参与合并
         push    rcx
         mov     r8d, 0xE9
         call    je_b
@@ -392,6 +475,53 @@ jx_inrange:
         jae     .o
         mov     eax, 1
 .o:     ret
+
+; cmp rax, [rip+addr]     rdx = 目标符号地址
+; 必须用 modrm=0x05（RIP 相对）；用 imm32 的话 64 位的格号会被截断。
+jx_cmprax_rip:
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0x3B
+        call    je_b
+        mov     r8d, 0x05
+        call    je_b
+        ; 不能用 rax 算 disp：调用方正拿 rax 装着目标格号。
+        mov     r11, [g_jit_cur]
+        add     r11, 4
+        mov     rcx, rdx
+        sub     rcx, r11
+        mov     r8d, ecx
+        jmp     je_d
+
+; mov rax, [rip+addr]     rdx = 目标符号地址
+jx_movrax_rip:
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0x8B
+        call    je_b
+        mov     r8d, 0x05
+        call    je_b
+        mov     r11, [g_jit_cur]
+        add     r11, 4
+        mov     rcx, rdx
+        sub     rcx, r11
+        mov     r8d, ecx
+        jmp    je_d
+
+; inc qword [rip+addr]    rdx = 目标符号地址
+jx_incq_rip:
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0xFF
+        call    je_b
+        mov     r8d, 0x05
+        call    je_b
+        mov     r11, [g_jit_cur]
+        add     r11, 4
+        mov     rcx, rdx
+        sub     rcx, r11
+        mov     r8d, ecx
+        jmp     je_d
 
 ; 条件跳转跳过紧随其后的退出块（块长由 jx_jcc_fix 回填）
 jx_jcc_over:
@@ -508,6 +638,7 @@ jx_uncond_to:
 
 ; jcc rel32；rcx = 目标格号，r8b = 条件码
 je_jcc:
+        mov     qword [g_jit_leabr], 1
         push    rcx
         push    r8
         mov     r8d, 0x0F
@@ -570,7 +701,9 @@ v_jit_hasloop:
         jbe     .yes
 .nx:    inc     rcx
         jmp     .l
-.no:    xor     eax, eax
+.no:    mov     [g_jit_badcell], rcx
+        mov     [g_jit_ndead], r12
+        xor     eax, eax
         jmp     .o
 .yes:   mov     eax, 1
 .o:     pop     r12
@@ -633,12 +766,45 @@ jx_bump:
 ; 的数组字面量是一整块 16000 格，步数因此报成 25314 而不是 1600 万。
 ; REX.W|R = 0x4D 在这里是对的：B 位扩展的是 rm 字段，而 rm 正是 r9
 ; （与 jx_maskrcx 的 0x4C 不同，那里的 rm 是 rcx）。
+; 合并：若上一条发出的指令正好是 lea r9,[r9+k]（中间没插进任何字节），
+; 就改写那个立即数，而不是再发一条。lea 全部写 r9，是一条 1 周期/条的
+; 串行依赖链，少一条就是实打实少一周期，不只是少一条指令。
+; 步数语义不变：被合并的格数加进了同一个 lea 的立即数。
 jx_flush:
         mov     r11, [g_jit_pend]
         test    r11, r11
         jz      .o
         mov     qword [g_jit_pend], 0
-        mov     r8d, 0x4D
+
+        cmp     qword [g_jit_leabr], 0
+        jne     .new                    ; 上一条 lea 之后有跳转：不能并
+        mov     rax, [g_jit_leaoff]
+        add     rax, [g_jit_leaw]
+        jz      .new                    ; 没有可合并的 lea
+        cmp     rax, [g_jit_cur]
+        jne     .new                    ; 中间发过别的指令
+        mov     rdx, [g_jit_leak]
+        add     rdx, r11
+        cmp     qword [g_jit_leaw], 1
+        jne     .mg4
+        cmp     rdx, 127
+        ja      .new                    ; imm8 放不下
+        mov     rax, [g_jit_leaoff]
+        mov     [rax], dl
+        mov     [g_jit_leak], rdx
+        ret
+.mg4:   mov     rax, [g_jit_leaoff]
+        mov     [rax], edx
+        mov     [g_jit_leak], rdx
+        ret
+
+.new:   ; 步数累加器只用 r9。
+        ;
+        ; 试过拆成 r9/r12 两条链交替（把「每块至少 1 周期」的依赖链
+        ; 减半），实测**没有收益**：biz 只快 0.6%（噪声级），
+        ; 却因为多占一个寄存器、打乱 7 个槽的分配，让 matmul 掉 6.4%。
+        ; 结论记在这里，别再重试。
+        mov     r8d, 0x4D               ; REX.W|R|B
         call    je_b
         cmp     r11, 127
         ja      .w32
@@ -646,12 +812,22 @@ jx_flush:
         call    je_b
         mov     r8d, 0x49
         call    je_b
+        mov     rax, [g_jit_cur]        ; 立即数字段 = 前缀 3 字节之后
+        mov     [g_jit_leaoff], rax
+        mov     qword [g_jit_leaw], 1
+        mov     qword [g_jit_leabr], 0
+        mov     [g_jit_leak], r11
         mov     r8d, r11d
         jmp     je_b
 .w32:  mov     r8d, 0x8D               ; lea r9, [r9+imm32]
         call    je_b
         mov     r8d, 0x89
         call    je_b
+        mov     rax, [g_jit_cur]
+        mov     [g_jit_leaoff], rax
+        mov     qword [g_jit_leaw], 4
+        mov     qword [g_jit_leabr], 0
+        mov     [g_jit_leak], r11
         mov     r8d, r11d
         jmp     je_d
 .o:     ret
@@ -771,12 +947,17 @@ jx_ecx_imm:
 ; masks the step counter instead of the address -- that is exactly the
 ; "steps short by a multiple of 65536" bug, and it cost ~5%% as well.
 jx_maskrcx:
-        mov     r8d, 0x4C
-        call    je_b
-        mov     r8d, 0x21
+        ; and ecx, imm32   ->  81 E1 imm32
+        ; 旧版是 and rcx, r12，为此常年占住 r12 存掩码。掩码是编译期常量
+        ; （SCRATCH_W-1），低 16 位全 1、高位全 0，所以 32 位与运算的结果
+        ; 与 64 位逐位相同 —— 直接把立即数编进指令，省掉一个常驻寄存器，
+        ; 也省掉每次寻址前的一条寄存器搬运。
+        mov     r8d, 0x81
         call    je_b
         mov     r8d, 0xE1
-        jmp     je_b
+        call    je_b
+        mov     r8d, SCRATCH_W-1
+        jmp    je_d
 
 ; mov rax, [r14+rcx*8]   （49 8B 04 CE）
 jx_memload:
@@ -844,6 +1025,10 @@ v_jit_compile:
         mov     qword [g_jit_why], 0
         mov     qword [g_jit_nfix], 0
         mov     qword [g_jit_pend], 0
+        mov     qword [g_jit_leaoff], 0
+        mov     qword [g_jit_leaw], 0
+        mov     qword [g_jit_leak], 0
+        mov     qword [g_jit_leabr], 0
         mov     qword [g_jit_ndead], 0
         mov     qword [g_jit_cand], 0
         mov     qword [g_jit_cand2], 0
@@ -929,13 +1114,6 @@ v_jit_compile:
 .pren:  inc     r13
         jmp     .pre
 .pred:
-        ; mov r12, SCRATCH_W-1   —— 环形下标掩码
-        mov     r8d, 0x49
-        call    je_b
-        mov     r8d, 0xBC               ; mov r12, imm64
-        call    je_b
-        mov     r8, SCRATCH_W-1
-        call    je_q
         ; 入口预算闸：只在进内核时查一次，
         ; 不再放在热回边上。
         call    jx_gate
@@ -956,6 +1134,10 @@ v_jit_compile:
         test    rax, rax
         jz      .knc
         call    v_kclear
+        ; 跳转落点：上一条 lea 不能被本块的结算合并。落点是另一条入口，
+        ; 从那儿进来时那条 lea 根本没执行，把格数并进它的立即数就会漏计
+        ; （biz 每轮四个 if 各漏一次）。这里把可合并标记清掉。
+        mov     qword [g_jit_leaw], 0
 .knc:
         ; 被消除的 ldi：整格不发，但它仍然是一次「执行」（步数要算）
         cmp     qword [g_jit_dead+r13*8], 0
@@ -1047,6 +1229,9 @@ v_jit_compile:
         je      .c_modi
         cmp     rax, OP_JMPI
         je      .c_jmpi
+        ; emit / patch 不进内核：它们会重写表本身，而区间内的跳转在编译期
+        ; 已经解析成 rel32，改一个字段就可能让整段机器码失效。这类程序
+        ; （diff2 那种自演化内核）继续走解释器，收益留给普通热循环。
         jmp     .why2
 
 ;----------------- 落到下一格 / 跳转
@@ -1085,6 +1270,58 @@ v_jit_compile:
         jmp     .cell
 .celld: jmp     .epi
 
+;---------------------------------------------------------------------
+;  .const_emit —— 把 A 槽赋成 rax 里的编译期常量
+;
+;  供常量折叠共用：整格退化成一条赋值，同时登记常量表，
+;  让下一格还能继续用立即数读它。
+;  in: rax = 常量值 ; r14 = 当前格
+;---------------------------------------------------------------------
+.const_emit:
+        mov     [g_jit_aval], rax       ; 先存，后面 jx_opnd 会动用 rax/rdx
+        mov     rdx, rax
+        mov     rcx, [r14+C_A]
+        call    v_kset
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .ce_store
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .ce_store
+        ; 常量进的是寄存器：mov rX, imm64
+        mov     r9, rdx
+        mov     rdx, [g_jit_aval]
+        call    jx_imm64
+        jmp     .plain
+.ce_store:
+        movsxd  rax, edx
+        cmp     rax, rdx
+        jne     .ce_wide
+        mov     r8d, 0x48               ; mov qword [rdi+disp32], imm32
+        call    je_b
+        mov     r8d, 0xC7
+        call    je_b
+        mov     r8d, 0x87
+        call    je_b
+        mov     ecx, dword [g_jit_aval]
+        shl     ecx, 3
+        mov     r8d, ecx
+        call    je_d
+        mov     r8d, dword [g_jit_aval]
+        call    je_d
+        jmp     .plain
+.ce_wide:
+        xor     r9, r9
+        mov     rdx, [g_jit_aval]
+        call    jx_imm64
+        xor     r9, r9
+        mov     ecx, dword [g_jit_aval]
+        mov     r10b, 0x89
+        call    jx_rm
+        jmp     .plain
+
 ;----------------- nop
 ;----------------- ldi A, imm
 .c_ldi: mov     rcx, [r14+C_A]
@@ -1098,7 +1335,28 @@ v_jit_compile:
         call    jx_imm64
         jmp     .plain
 .ldi_mem:
+        ; 槽不在寄存器池里：直接 mov qword [rdi+slot*8], imm。
+        ; 旧写法是「movabs rax,imm / mov ecx,slot / mov [r14+rcx*8],rax」
+        ; 三条指令 + 一个额外寄存器，而 x86 的 C7 /0 本来就能把 imm32
+        ; 直接写进内存。超出 imm32 时才退回旧路径。
         mov     [g_jit_aval], rdx
+        movsxd  rax, edx
+        cmp     rax, rdx
+        jne     .ldi_wide
+        mov     r8d, 0x48               ; mov qword [rdi+disp32], imm32
+        call    je_b
+        mov     r8d, 0xC7
+        call    je_b
+        mov     r8d, 0x87
+        call    je_b
+        mov     ecx, dword [g_jit_aval]
+        shl     ecx, 3
+        mov     r8d, ecx
+        call    je_d
+        mov     r8d, dword [r14+C_B]
+        call    je_d
+        jmp     .plain
+.ldi_wide:
         xor     r9, r9
         mov     rdx, [r14+C_B]
         call    jx_imm64
@@ -1158,6 +1416,21 @@ v_jit_compile:
 .c_sub: mov     r15, 1
         jmp     .bin
 .c_mul: mov     r15, 2
+        ; 两个操作数都是块内常量：乘积在编译期算掉，整格退化成一条赋值。
+        ; 若不折，像 `c = a * b`（a、b 都是 ldi 常量）在热循环里
+        ; 每轮都要 mov+imul 重算一次同一个常量。
+        mov     rcx, [r14+C_A]
+        call    v_kget
+        test    rax, rax
+        jz      .bin
+        mov     [g_jit_aval], rdx
+        mov     rcx, [r14+C_B]
+        call    v_kget
+        test    rax, rax
+        jz      .bin
+        mov     rax, rdx
+        imul    rax, [g_jit_aval]
+        jmp     .const_emit
 .bin:   mov     rcx, [r14+C_A]
         mov     rdx, [r14+C_B]
         call    jx_acc
@@ -1198,6 +1471,23 @@ v_jit_compile:
         movsxd  rax, edx
         cmp     rax, rdx
         jne     .why4
+        ; 乘法两侧都是块内已知常量时，乘积在编译期算掉：
+        ; 整格退化成一条 ldi。这是纯 DCE，不发任何运算指令。
+        ; （加法/减法方向早就折了；乘法漏了，于是
+        ;   `s = s + a*b` 里 a、b 都是常量时，每轮仍要重算一次 5*7。）
+        mov     rcx, [r14+C_A]
+        call    v_kget
+        test    rax, rax
+        jz      .muli_nc
+        mov     [g_jit_aval], rdx       ; A 的常量值
+        mov     rcx, [r14+C_B]
+        call    v_kget
+        test    rax, rax
+        jz      .muli_nc
+        mov     rax, rdx
+        imul    rax, [g_jit_aval]       ; 编译期乘法
+        jmp     .const_emit
+.muli_nc:
         mov     rcx, [r14+C_A]
         call    jx_opnd
         test    rax, rax
@@ -1293,8 +1583,9 @@ v_jit_compile:
         jmp     .cc
 .c_lt:  mov     r15, 0x82
 .cc:    mov     [g_jit_cc], r15
-        call    jx_flush                ; 必须在 cmp 之前：add r9 会改标志位
+        call    jx_flush                ; 必须在 cmp 之前：插在 cmp 与 jcc 之间会拆散宏融合
         mov     rcx, [r14+C_A]
+        mov     [g_jit_sa], rcx
         call    jx_opnd
         mov     [g_jit_ais], rax
         mov     [g_jit_aval], rdx
@@ -1314,6 +1605,59 @@ v_jit_compile:
 .cc_areg:
         mov     r9, [g_jit_aval]
 .cc_cmp:
+        ; ---- A 是块内常量（k op B）：把比较反成 B op' k ----
+        ; lt 10, 3 这种写法里 A 是 ldi 出来的常量，旧版会为它发一条
+        ; movabs 把常量搬进寄存器，再 cmp 寄存器、寄存器。反过来说
+        ; k < B 就是 B > k，cmp B, imm32 一条就够，那条 ldi 随即变死码。
+        ; 条件码同步换向：jl(82) <-> jg(8F)；je/jne 是相等，不用换。
+        cmp     qword [g_jit_ais], 0
+        je      .cc_bk
+        mov     rcx, [g_jit_sa]
+        call    v_kget
+        test    rax, rax
+        jz      .cc_bk
+        mov     rdx, [g_jit_kval+rcx*8]
+        movsxd  rax, edx
+        cmp     rax, rdx
+        jne     .cc_bk                  ; 放不进 imm32
+        mov     rax, [g_jit_cc]
+        cmp     rax, 0x82               ; jl -> jg
+        jne     .cca_noswap
+        mov     qword [g_jit_cc], 0x8F
+.cca_noswap:
+        mov     [g_jit_kval+0], rdx
+        cmp     qword [g_jit_bis], 0
+        jne     .cca_breg
+        mov     r8d, 0x48               ; cmp qword [rdi+disp32], imm32
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xBF
+        call    je_b
+        mov     r8d, dword [g_jit_bval]
+        call    je_d
+        mov     r8d, dword [g_jit_kval+0]
+        call    je_d
+        jmp     .cc_t
+.cca_breg:
+        mov     r9, [g_jit_bval]
+        mov     r8d, r9d                ; cmp r64, imm32
+        shr     r8d, 3
+        and     r8d, 1
+        or      r8d, 0x48
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xF8
+        mov     eax, r9d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+        mov     r8d, dword [g_jit_kval+0]
+        call    je_d
+        jmp     .cc_t
+
+.cc_bk:
         ; 语义是 A < B。若 B 是块内已知常量，cmp 直接吃立即数。
         ; 注意方向：lt/jz/jnz 的条件码是 A 与 B 比较得出的，换成
         ; A vs imm 后方向不变，可以照用。
@@ -1420,18 +1764,51 @@ v_jit_compile:
         movsxd  rax, edx
         cmp     rax, rdx
         jne     .why4
+        mov     [g_jit_res], rdx
+        ; A += B*imm。旧写法是「mov rax,B / imul rax,rax,imm / add A,rax」
+        ; 三条；imul 的三操作数形式本来就能直接吃寄存器或内存操作数，
+        ; 所以把源直接写进 imul，省掉那条搬运。
         mov     rcx, [r14+C_B]
-        call    jx_load_rax
-        xor     r9, r9
-        xor     r11, r11
-        mov     ecx, dword [r14+C_TTRUE]
+        call    jx_opnd
+        test    rax, rax
+        jz      .mdi_mem
+        mov     [g_jit_bval], rdx       ; 源在寄存器
+        ; A += B*2/4/8 用 lea 一条搞定（A、B 都必须在池里）
+        mov     r15, [g_jit_res]
+        cmp     r15, 2
+        jb      .mdi_imul
+        cmp     r15, 8
+        ja      .mdi_imul
+        mov     rax, r15
+        dec     rax
+        test    rax, r15                ; 2/4/8 才是 2 的幂
+        jnz     .mdi_imul
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .mdi_imul              ; A 在内存：退回 imul 路径
+        mov     r9, rdx
+        mov     r11, [g_jit_bval]
+        call    jx_lea_add
+        jmp     .plain
+.mdi_imul:
+        mov     r11, [g_jit_bval]
+        xor     r9, r9                  ; 目的地 rax
+        mov     r15, 0
+        mov     ecx, dword [g_jit_res]
         call    jx_imulimm
+        jmp     .mdi_add
+.mdi_mem:
+        mov     ecx, edx
+        mov     edx, dword [g_jit_res]
+        call    jx_imulmemimm
+.mdi_add:
         mov     rcx, [r14+C_A]
         xor     r15, r15
         call    jx_add_rax
         jmp     .plain
 
-;----------------- 内存类：r14 = 基址, r12 = 掩码
+;----------------- 内存类：r14 = 基址（掩码已编成 imm32）
 ; 生成代码只拿 rax / rcx / rdx 当临时寄存器，它们都不在寄存器池里，
 ; 所以内存类操作码不会和钉住的槽打架。
 
@@ -1563,7 +1940,12 @@ v_jit_compile:
         mov     r11, [g_jit_stax_v]
         test    r11, r11
         jz      .stax_go
-        mov     r8d, 0x48               ; mov rax, rN
+        ; mov rax, rN —— rm 字段是源寄存器，第 4 位必须进 REX.B。
+        ; 只写低 3 位会把 r12 编成 rsp（12 & 7 == 4），数组元素就写错了。
+        mov     r8d, r11d
+        shr     r8d, 3
+        and     r8d, 1
+        or      r8d, 0x48
         call    je_b
         mov     r8d, 0x89
         call    je_b
@@ -1718,104 +2100,197 @@ v_jit_compile:
         mov     rcx, [r14+C_B]
         mov     rax, rcx
         shr     rax, 31
-        jnz     .modi_idiv              ; d >= 2^31：保守
-        ; m = floor((2^64-1)/d)+1，编译期算一次
-        mov     rax, -1
+        jnz     .modi_idiv              ; d >= 2^31：退回 idiv（保守）
+        cmp     rcx, 2
+        jb      .modi_idiv
+
+        ; ---- 编译期算魔法数 ------------------------------------------
+        ; q = floor(A*m / 2^s)，m = ceil(2^s/d)。
+        ; 选最小的 s，使得对一切 A < 2^31 误差项都不到一个商单位，
+        ; 同时 m 仍能放进 33 位 —— 于是 A*m 不会溢出 64 位，
+        ; r = A - q*d 用普通 imul 就够，不需要 128 位乘法。
+        ;
+        ; 判据（D 是除数）：qmax = (2^31-1)/d，
+        ;      qmax*e + (d-1)*m < 2^s ，其中 e = m*d - 2^s
+        ; 满足它就是精确的，对全部 A < 2^31 成立。
+        ;
+        ; 这里的 div 是编译期一次性的，不进热路径，所以形式怎么写都行。
+        mov     [g_jit_t5], rcx         ; d
+        mov     qword [g_jit_t6], 1     ; s
+.mm_s:  ; m = ceil(2^s / d)
+        mov     rcx, [g_jit_t6]
+        mov     rax, 1
+        shl     rax, cl
         xor     edx, edx
-        div     rcx
+        div     qword [g_jit_t5]
+        test    rdx, rdx
+        jz      .mm_m
         inc     rax
-        mov     [g_jit_kval+0], rax
+.mm_m:  mov     [g_jit_sa], rax         ; m
+        mov     rcx, 1
+        shl     rcx, 33
+        cmp     rax, rcx
+        jae     .mm_next                ; m 太长，A*m 可能溢出 64 位
 
+        ; e = m*d - 2^s
+        mov     r10, rax
+        imul    r10, [g_jit_t5]
+        mov     rcx, [g_jit_t6]
+        mov     r11, 1
+        shl     r11, cl
+        sub     r10, r11                ; e
+
+        ; qmax = (2^31-1) / d
+        mov     rax, 0x7FFFFFFF
+        xor     edx, edx
+        div     qword [g_jit_t5]
+        imul    r10, rax                ; qmax*e
+
+        ; (d-1)*m
+        mov     rax, [g_jit_t5]
+        dec     rax
+        imul    rax, [g_jit_sa]
+        add     r10, rax
+
+        ; 与 2^s 比
+        mov     rcx, [g_jit_t6]
+        mov     r11, 1
+        shl     r11, cl
+        cmp     r10, r11
+        jb      .mm_ok
+
+.mm_next:
+        inc     qword [g_jit_t6]
+        cmp     qword [g_jit_t6], 63
+        jb      .mm_s
+        jmp     .modi_idiv              ; 找不到就退回 idiv，绝不猜
+
+.mm_ok:
+        ; ---- 发码：q = (A*m) >> s ; r = A - q*d ----------------------
+        ; A 若钉在寄存器里，就地算完，省掉首尾两条搬运：
+        ;   旧：mov rax,A / movabs rcx,m / imul rcx,rax / shr / imul / sub / mov A,rax
+        ;   新：movabs rcx,m / imul rcx,R / shr / imul / sub R,rcx
+        ; rcx 是临时寄存器，永远不在池里（池只有 rbx/rbp/r8/r10/r11/r13/r15）。
         mov     rcx, [r14+C_A]
-        xor     r9, r9
-        call    jx_gslot                ; mov rax, A
-        mov     r8d, 0x48               ; mov rdx, rax
+        call    jx_opnd
+        test    rax, rax
+        jz      .mm_mem
+        mov     [g_jit_aval], rdx      ; A 的寄存器号
+        ; magic 乘数 m 只要装进 32 位就能用 `mov ecx, imm32`（5 字节），
+        ; 写 ecx 自动零扩展到 rcx，后面的 imul rcx,R 结果与 movabs 一致。
+        ; 省下 5 字节 = 每轮少喂一次取指/uop cache；biz 的取模在循环体里。
+        mov     r8, [g_jit_sa]
+        mov     rax, r8
+        shr     rax, 32
+        jnz     .mm_wide                ; 高位非零才需要 64 位装载
+        ; 注意不能写 cmp r8, 0xFFFFFFFF：那个立即数不落在 imm32 的有符号
+        ; 范围内，编码出来的比较方向会和直觉相反。
+        mov     r8d, 0xB9              ; mov ecx, m
         call    je_b
-        mov     r8d, 0x89
-        call    je_b
-        mov     r8d, 0xC2
-        call    je_b
-        mov     r8d, 0x48               ; shr rdx, 32
-        call    je_b
-        mov     r8d, 0xC1
-        call    je_b
-        mov     r8d, 0xEA
-        call    je_b
-        mov     r8d, 0x20
-        call    je_b
-        mov     r8d, 0x0F               ; jnz -> 慢路径
-        call    je_b
-        mov     r8d, 0x85
-        call    je_b
-        mov     rax, [g_jit_cur]
-        mov     [g_jit_t3], rax
-        xor     r8d, r8d
+        mov     r8d, dword [g_jit_sa]
         call    je_d
-
-        ; ---- 快速路径（A, d 都是非负且 < 2^31）----
-        call    jx_xmm_save             ; 保住 A（mul 毁 rdx:rax）
-        mov     r8d, 0x48               ; mov rcx, imm64
+        jmp     .mm_go
+.mm_wide:
+        mov     r8d, 0x48              ; movabs rcx, m
         call    je_b
         mov     r8d, 0xB9
         call    je_b
-        mov     r8, [g_jit_kval+0]
+        mov     r8, [g_jit_sa]
         call    je_q
-        mov     r8d, 0x48               ; mul rcx -> rdx:rax
+.mm_go:
+        ; imul rcx, R  ->  48 0F AF (C8|R)
+        mov     r9, [g_jit_aval]
+        mov     r8d, r9d
+        shr     r8d, 3
+        and     r8d, 1
+        or      r8d, 0x48
         call    je_b
-        mov     r8d, 0xF7
+        mov     r8d, 0x0F
         call    je_b
-        mov     r8d, 0xE1
+        mov     r8d, 0xAF
         call    je_b
-        mov     r8d, 0x48               ; imul rdx, rdx, imm32
+        mov     r8d, 0xC8
+        mov     eax, r9d
+        and     eax, 7
+        or      r8d, eax
+        call    je_b
+        mov     r8d, 0x48              ; shr rcx, s
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE9
+        call    je_b
+        mov     r8d, dword [g_jit_t6]
+        call    je_b
+        mov     r8d, 0x48              ; imul rcx, rcx, d
         call    je_b
         mov     r8d, 0x69
         call    je_b
-        mov     r8d, 0xD2
+        mov     r8d, 0xC9
         call    je_b
-        mov     r8d, dword [g_jit_sb]
+        mov     r8d, dword [g_jit_t5]
         call    je_d
-        call    jx_xmm_load             ; rax = A
-        mov     r8d, 0x48               ; sub rax, rdx
+        ; sub R, rcx  ->  REX.W 29 (C8|R)，reg=rcx，rm=R
+        mov     r9, [g_jit_aval]
+        mov     r8d, r9d
+        shr     r8d, 3
+        and     r8d, 1
+        or      r8d, 0x48
         call    je_b
         mov     r8d, 0x29
         call    je_b
-        mov     r8d, 0xD0
+        mov     r8d, 0xC8
+        mov     eax, r9d
+        and     eax, 7
+        or      r8d, eax
         call    je_b
-        mov     rcx, [r14+C_A]
-        xor     r9, r9
-        call    jx_sslot
-        call    jx_jmpf                 ; 跳过慢路径（末尾回填）
-
-        ; ---- 慢路径：idiv（被除数 >= 2^31 或除数为负）----
-        mov     rax, [g_jit_cur]
-        mov     rcx, [g_jit_t3]
-        lea     rdx, [rcx+4]
-        sub     rax, rdx
-        mov     [rcx], eax
-        ; 除数是编译期常数，但慢路径入口的 rcx 已被 jnz 前的比较毁掉，
-        ; 这里必须从 g_jit_sb 重新取。
-        mov     ecx, dword [g_jit_sb]
-        call    jx_ecx_imm
-        mov     rcx, [r14+C_A]
-        xor     r9, r9
-        call    jx_gslot
-        mov     r8d, 0x48               ; cqo
-        call    je_b
-        mov     r8d, 0x99
-        call    je_b
-        mov     r8d, 0x48               ; idiv rcx
-        call    je_b
-        mov     r8d, 0xF7
-        call    je_b
-        mov     r8d, 0xF9
-        call    je_b
-        mov     rcx, [r14+C_A]
-        mov     r9, 2
-        call    jx_sslot
-        call    jx_jmpf_fix
         jmp     .plain
 
-; mod imm 且 A 走 idiv 的两条收尾路径
+.mm_mem:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     r8d, 0x48               ; movabs rcx, m
+        call    je_b
+        mov     r8d, 0xB9
+        call    je_b
+        mov     r8, [g_jit_sa]
+        call    je_q
+        mov     r8d, 0x48               ; imul rcx, rax
+        call    je_b
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0xAF
+        call    je_b
+        mov     r8d, 0xC8
+        call    je_b
+        mov     r8d, 0x48               ; shr rcx, s
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE9
+        call    je_b
+        mov     r8d, dword [g_jit_t6]
+        call    je_b
+        mov     r8d, 0x48               ; imul rcx, rcx, d
+        call    je_b
+        mov     r8d, 0x69
+        call    je_b
+        mov     r8d, 0xC9
+        call    je_b
+        mov     r8d, dword [g_jit_t5]
+        call    je_d
+        mov     r8d, 0x48               ; sub rax, rcx
+        call    je_b
+        mov     r8d, 0x29
+        call    je_b
+        mov     r8d, 0xC8
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
 .modi_one:
         xor     r8d, r8d                ; xor eax, eax
         mov     r8d, 0x31
@@ -1848,14 +2323,94 @@ v_jit_compile:
         call    jx_sslot
         jmp     .plain
 
-;----------------- jmpi A：跳到 A 槽里放着的格号
-; 目标格在编译期是未知的（它由运行期的表决定），所以原生代码不试图跳进去，
-; 而是把目标格号写进 S_JTGT 后退出（ret 回 v_jit_run）。调用方看到 S_JTGT
-; 非 0 就知道该让解释器从那格接着跑。这样 jmpi 不再让整段特化被放弃。
+;----------------- jmpi A：跳到 A 槽里放着的格号（按表跳，不是按地址）
+;
+; 目标格在编译期未知，但它落在已编译区间内时，原生代码完全可以自己跳过去：
+; g_jit_off[格号] 记着该格在代码页里的偏移，加上代码页基址就是地址。于是
+; jmpi 变成「查表 → 加基址 → jmp」，和传统语言的间接跳转是同一形状。
+;
+; 目标在区间外（或越界）时才退场，把格号写进 S_JTGT 交回解释器。
+; 注意不能像旧版那样无条件退场：diff2 每轮都从这里出去再进来，
+; 比纯解释器还慢。
 .c_jmpi:
         mov     rcx, [r14+C_A]
-        xor     r9, r9                  ; 目标寄存器 = rax
-        call    jx_gslot                ; mov rax, A
+        xor     r9, r9
+        call    jx_gslot                ; rax = 目标格号
+        mov     [g_jit_t4], rax
+
+        ; if (目标 < start) -> slow
+        mov     rdx, g_jit_start
+        call    jx_cmprax_rip
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0x82               ; jb rel32
+        call    je_b
+        mov     rax, [g_jit_cur]
+        mov     [g_jit_t1], rax
+        xor     r8d, r8d
+        call    je_d
+
+        ; if (目标 >= end) -> slow
+        mov     rax, [g_jit_t4]
+        mov     rdx, g_jit_end
+        call    jx_cmprax_rip
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0x83               ; jae rel32
+        call    je_b
+        mov     rax, [g_jit_cur]
+        mov     [g_jit_t2], rax
+        xor     r8d, r8d
+        call    je_d
+
+        ; ---- 快路：mov rcx, [g_jit_off + 目标*8] / add rcx, 基址 / jmp rcx ----
+        call    jx_flush
+        mov     r8d, 0x49               ; mov r10, imm64
+        call    je_b
+        mov     r8d, 0xBA
+        call    je_b
+        mov     r8, g_jit_off
+        call    je_q
+        mov     r8d, 0x49               ; mov rcx, [r10+rax*8]
+        call    je_b
+        mov     r8d, 0x8B
+        call    je_b
+        mov     r8d, 0x04
+        call    je_b
+        mov     r8d, 0xC2
+        call    je_b
+        mov     r8d, 0x49               ; mov r11, 代码页基址
+        call    je_b
+        mov     r8d, 0xBB
+        call    je_b
+        mov     r8, [g_jit_base]
+        call    je_q
+        mov     r8d, 0x4C               ; add rcx, r11
+        call    je_b
+        mov     r8d, 0x01
+        call    je_b
+        mov     r8d, 0xD9
+        call    je_b
+        mov     r8d, 0x48               ; jmp rcx
+        call    je_b
+        mov     r8d, 0xFF
+        call    je_b
+        mov     r8d, 0xE1
+        call    je_b
+
+        ; ---- 慢路：两个条件跳到这里 ----
+        mov     rax, [g_jit_cur]
+        mov     rcx, [g_jit_t1]
+        lea     rdx, [rcx+4]
+        sub     rax, rdx
+        mov     [rcx], eax
+        mov     rax, [g_jit_cur]
+        mov     rcx, [g_jit_t2]
+        lea     rdx, [rcx+4]
+        sub     rax, rdx
+        mov     [rcx], eax
+
+        mov     rax, [g_jit_t4]
         mov     r8d, 0x48               ; mov qword [rdi+S_JTGT*8], rax
         call    je_b
         mov     r8d, 0x89
@@ -1978,6 +2533,11 @@ v_jit_compile:
         call    [k_VirtualProtect]
 
         mov     qword [g_jit_ok], 1
+        ; -dumpcode：把这次生成的原生码落盘，供反汇编核对
+        cmp     qword [g_dumpcode], 0
+        je      .nodump
+        call    v_jit_dumpfile
+.nodump:
         mov     rax, 1
         jmp     .out
 
@@ -2359,12 +2919,26 @@ v_jit_dce:
         mov     [g_jit_pend2+r15*8], r13
         inc     qword [g_jit_cand]
 
-.rd_a:  ; ---- A 位读（永远不可折）
+.rd_a:  ; ---- A 位读
+        ; 比较类的 A 位也能折（k < b 编成 b > k），所以这里按 B 位那套
+        ; 判据放行，ldi 才能被认定成死码删掉。
         mov     rax, [g_jit_ccop]
         call    .reads_a
         test    rax, rax
         jz      .rd_b
         mov     rcx, [r14+C_A]
+        mov     rax, [g_jit_ccop]
+        call    .foldable_a
+        test    rax, rax
+        jz      .rd_a_bad
+        cmp     rcx, JIT_NSLOT
+        jae     .rd_b
+        cmp     qword [g_jit_pend2+rcx*8], -1
+        je      .rd_b
+        cmp     qword [g_jit_xarr+rcx*8], 0
+        jne     .rd_a_bad              ; 跨过落点，常量表已清
+        jmp     .rd_b
+.rd_a_bad:
         call    .mark_bad
 
 .rd_b:  ; ---- B 位读（比较类可折）
@@ -2578,6 +3152,18 @@ v_jit_dce:
         ret
 
 ; rax = 操作码 -> rax = 1 若 B 位的读能吃立即数（只有融合比较类）
+.foldable_a:
+        cmp     rax, OP_LT
+        je      .fa_y
+        cmp     rax, OP_JZ
+        je      .fa_y
+        cmp     rax, OP_JNZ
+        je      .fa_y
+        xor     eax, eax
+        ret
+.fa_y:  mov     eax, 1
+        ret
+
 .foldable_b:
         cmp     rax, OP_LT
         je      .fb_y
