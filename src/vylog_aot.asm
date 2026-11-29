@@ -573,7 +573,11 @@ v_aot_emit:
         mov     rax, [g_hl_n]
         shl     rax, 6
         mov     r14, rax
-        mov     r15, MAX_OUTS*8
+        ; 这里原本还预留 MAX_OUTS*8 = 2 MB 的输出区，但加载器从未用过它：
+        ; 产物跑起来时输出游标取的是 g_state+G_OUTBUF，那是启动时就
+        ; VirtualAlloc 好的独立缓冲。这 2 MB 纯粹是写盘时的死重量
+        ; （sum 的产物总共才几十 KB，其中 2 MB 是它），去掉不影响语义。
+        xor     r15, r15
 
         mov     rax, AOT_H_SIZE
         add     rax, r13

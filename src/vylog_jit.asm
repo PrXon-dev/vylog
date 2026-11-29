@@ -726,6 +726,12 @@ v_alloc_rw:
 ;   out: rax = 1 寄存器 / 0 内存；rdx = 寄存器号 或 位移
 ;---------------------------------------------------------------------
 jx_opnd:
+        ; 槽号越界（>= JIT_NSLOT 的是 S_* 系统槽或数组下标）必须走内存。
+        ; 不检查就直接读 g_jit_map+rcx*8，会读到 map 数组之外的相邻变量；
+        ; 那恰好是 -1 时侥幸无事，一旦寄存器池或布局变化就成了「给系统槽
+        ; 发的 ldi 被编成 movabs rX,imm，踩掉一个真实槽」的静默错误。
+        cmp     rcx, JIT_NSLOT
+        jae     .mem
         mov     rax, [g_jit_map+rcx*8]
         cmp     rax, -1
         je      .mem
