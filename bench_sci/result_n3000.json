@@ -1,0 +1,24 @@
+{
+ "vylog": {
+  "dot": 2165,
+  "reduce": 1437,
+  "prefix": 2290,
+  "saxpy": 4846,
+  "conv": 9941
+ },
+ "c": {
+  "dot": 662,
+  "reduce": 625,
+  "prefix": 647,
+  "saxpy": 1484,
+  "conv": 2169
+ },
+ "np_i": {
+  "dot": 1146,
+  "reduce": 438,
+  "prefix": null,
+  "saxpy": 4647,
+  "conv": 13543
+ },
+ "N": 3000
+}
