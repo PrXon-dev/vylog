@@ -47,7 +47,10 @@ def run_inner(cmd, pat, n=N):
         m = re.search(pat, p.stdout)
         if m:
             v = m.group(1) or m.group(2)
-            inner.append(int(v))
+            # Go 的 time.Since 偶发返回 0（单调时钟读数不够精细），
+            # 计入 min 会把整项压成 0.000。0 不是有效测量，丢掉。
+            if int(v) > 0:
+                inner.append(int(v))
         if outs is None:
             outs = " ".join(re.findall(r"14683|7837|4203", p.stdout))
     return (min(inner) if inner else None), outs, min(walls)
