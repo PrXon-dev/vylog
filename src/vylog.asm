@@ -220,11 +220,22 @@ start:
         mov     rax, [g_qpcf]
         mov     [g_state+G_QPCF], rax
 
+        ; 分配之前必须知道 -lowmem 开没开：v_cmdline 会重新扫一遍，
+        ; 但那已经排在所有 VirtualAlloc 之后了。这里只做标志位预扫。
+        call    v_prescan
+        call    v_aot_parse
+        call    v_fast_parse
+
         mov     rcx, MAX_CELLS*CELL_SIZE
-        call    v_alloc
+        call    v_reserve
         test    rax, rax
         jz      .oom
         mov     [g_state+G_CELLS], rax
+        ; 格子表是编译的基石：编译器会按 MAX_CELLS 清零，
+        ; 所以 -lowmem 也得全量提交。
+        mov     rcx, rax
+        mov     rdx, MAX_CELLS*CELL_SIZE
+        call    v_commit
 
         mov     rcx, MAX_LABELS*L_SIZE
         call    v_alloc
@@ -233,22 +244,42 @@ start:
         mov     [g_state+G_LABELS], rax
 
         mov     rcx, MAX_SRC
-        call    v_alloc
+        call    v_reserve
         test    rax, rax
         jz      .oom
         mov     [g_state+G_SRC], rax
+        mov     rdx, MAX_SRC
+        cmp     qword [g_lowmem], 0
+        je      .sbc
+        mov     rdx, 262144
+.sbc:   mov     rcx, rax
+        call    v_commit
 
         mov     rcx, MAX_WORKERS*MAX_OUTS*8   ; one private segment per core
-        call    v_alloc
+        call    v_reserve
         test    rax, rax
         jz      .oom
         mov     [g_state+G_OUTBUF], rax
+        mov     rcx, rax                ; 只提交核 0 的 2 MB
+        mov     rdx, MAX_OUTS*8
+        cmp     qword [g_lowmem], 0     ; -lowmem：先给 64K，写满了才扩
+        je      .obc
+        mov     rdx, 65536
+.obc:   call    v_commit
 
+        ; 输入表 8 MB。普通模式整块提交（每次运行都会填满）；
+        ; -lowmem 下只保留地址空间，真用到才提交。
         mov     rcx, MAX_INPUT*8
-        call    v_alloc
+        call    v_reserve
         test    rax, rax
         jz      .oom
         mov     [g_state+G_INPUT], rax
+        cmp     qword [g_lowmem], 0
+        jne     .inres
+        mov     rcx, rax
+        mov     rdx, MAX_INPUT*8
+        call    v_commit
+.inres:
 
         mov     rcx, (NSLOT+NSYS)*8*MAX_WORKERS
         call    v_alloc
@@ -262,17 +293,33 @@ start:
         jz      .oom
         mov     [g_state+G_WORKERS], rax
 
-        mov     rcx, MAX_WORKERS*MAX_HIST*16   ; one private version history per core
-        call    v_alloc
+        ; 版本历史区：地址空间照旧 8 x 1M x 16B = 128 MB，但只「保留」
+        ; 不「提交」。没跑过 save 的进程提交量是 0，跑过多少提交多少。
+        ; 这样每核的线性下标不用改，也不用加锁去共享一块缓冲。
+        mov     rcx, MAX_WORKERS*MAX_HIST*16
+        call    v_reserve
         test    rax, rax
         jz      .oom
         mov     [g_hist], rax
+        ; 先只提交核 0 的那一份。多核分片真起来了再由
+        ; spawn 逐个提交，单核程序的提交量就不会被
+        ; 「可能会用 8 核」这件事提前收税。
+        ; -lowmem 起点给 512 KB（3.2 万条历史），满了再往上扩。
+        mov     rcx, rax
+        mov     rdx, MAX_HIST*16
+        cmp     qword [g_lowmem], 0
+        je      .hbc
+        mov     rdx, 524288
+.hbc:   call    v_commit
 
         mov     rcx, MAX_WORKERS*SCRATCH_W*8
-        call    v_alloc
+        call    v_reserve
         test    rax, rax
         jz      .oom
         mov     [g_scratch], rax
+        mov     rcx, rax                ; 只提交核 0 的 512 KB
+        mov     rdx, SCRATCH_W*8
+        call    v_commit
 
         mov     rcx, MAX_CHUNK
         call    v_alloc
@@ -286,17 +333,38 @@ start:
         jz      .oom
         mov     [g_ctx], rax
 
-        ; 每线程一份私有格子表：多核时不存在任何共享写
+        ; 每线程一份私有格子表：多核时不存在任何共享写。
+        ; 单核跑不动第 2..8 份，所以先只提交第 1 份。
         mov     rcx, MAX_WORKERS*MAX_CELLS*CELL_SIZE
-        call    v_alloc
+        call    v_reserve
         test    rax, rax
         jz      .oom
         mov     [g_state+G_CELLCOPY], rax
+        mov     rcx, rax
+        mov     rdx, MAX_CELLS*CELL_SIZE
+        call    v_commit
+
+        ; 如果本镜像本身就是全量编译的产物（带 vaot 节），
+        ; 直接装表跑原生码，不读源码、不编译。
+        call    v_aot_boot
+        test    rax, rax
+        jz      .notprod
+        xor     ecx, ecx
+        call    [k_ExitProcess]
+.notprod:
 
         call    v_banner
         call    v_calib
 
         call    v_cmdline
+        ; 多用户共用：分配、banner、命令行都就位之后才进来。
+        ; 早于分配进来会拿到全空的缓冲指针。
+        cmp     qword [g_shared_users], 0
+        je      .noshrun
+        call    v_shared_run
+        mov     ecx, eax
+        call    [k_ExitProcess]
+.noshrun:
         mov     rcx, [g_state+G_SRC]
         mov     rdx, [g_state+G_INLEN]
         test    rdx, rdx
@@ -351,7 +419,16 @@ start:
         call    v_compile_hl
         cmp     qword [g_hl_ok], 0
         je      .hlerr
-        call    v_phase_hl
+        ; 全量编译模式：产出独立 exe，不在本进程里跑。
+        cmp     qword [g_aot_on], 0
+        je      .hlrun
+        call    v_aot_emit
+        mov     ecx, 3                  ; 编译期拒绝 -> 退出码 3
+        test    rax, rax
+        jz      .aotbad
+        xor     ecx, ecx
+.aotbad:call    [k_ExitProcess]
+.hlrun: call    v_phase_hl
         xor     ecx, ecx
         call    [k_ExitProcess]
 .hlerr: call    v_hl_error
@@ -374,10 +451,33 @@ v_alloc:
         sub     rsp, 0x28
         mov     rdx, rcx
         xor     ecx, ecx
-        mov     r8d, 3000h
+        mov     r8d, 3000h          ; MEM_COMMIT | MEM_RESERVE
         mov     r9d, 4
         call    [k_VirtualAlloc]
         add     rsp, 0x28
+        ret
+
+; 只要地址空间，不要物理页：页在你第一次写它的时候才提交。
+; 版本历史这种「上限大、实际用量看负载」的缓冲用这个。
+v_reserve:
+        sub     rsp, 0x28
+        mov     rdx, rcx
+        xor     ecx, ecx
+        mov     r8d, 2000h          ; MEM_RESERVE
+        mov     r9d, 4
+        call    [k_VirtualAlloc]
+        add     rsp, 0x28
+        ret
+
+; 提交已保留的区间。  in: rcx = 地址, rdx = 字节数
+v_commit:
+        sub     rsp, 0x28
+        test    rdx, rdx
+        jz      .co
+        mov     r8d, 1000h          ; MEM_COMMIT
+        mov     r9d, 4
+        call    [k_VirtualAlloc]
+.co:    add     rsp, 0x28
         ret
 
 v_tsc:
@@ -612,6 +712,44 @@ v_banner:
         ret
 
 ;=====================================================================
+;  命令行标志预扫：只看 -lowmem / -nocomp / -shared，不读文件名
+;=====================================================================
+v_prescan:
+        push    rsi
+        push    rbx
+        sub     rsp, 0x28
+        call    [k_GetCommandLineA]
+        mov     rsi, rax
+        xor     ebx, ebx                ; 0 = 当前不在标志串里
+.ps:    movzx   eax, byte [rsi]
+        test    al, al
+        jz      .psd
+        cmp     al, '-'                 ; 新标志开始
+        jne     .psn
+        movzx   eax, byte [rsi+1]
+        or      al, 20h
+        cmp     al, 'l'
+        jne     .psh1
+        cmp     dword [rsi+2], 'owme'   ; "owme"
+        je      .pslow
+        jmp     .psn
+.psh1:  cmp     al, 's'
+        jne     .psn
+        cmp     dword [rsi+2], 'hare'   ; "hare"
+        jne     .psn
+        lea     rcx, [rsi+7]
+        call    v_shared_parse
+        jmp     .psn
+.pslow: mov     qword [g_lowmem], 1
+        jmp     .psn
+.psn:   inc     rsi
+        jmp     .ps
+.psd:   add     rsp, 0x28
+        pop     rbx
+        pop     rsi
+        ret
+
+;=====================================================================
 ;  命令行
 ;=====================================================================
 v_cmdline:
@@ -637,9 +775,49 @@ v_cmdline:
         movzx   eax, byte [rsi+1]
         or      al, 20h
         cmp     al, 'f'
-        je      .file
+        jne     .nf0
+        ; "-fast" 与 "-f 文件名" 都以 -f 开头。先把整词比一遍，
+        ; 否则 fast 会被当成文件名参数。比较不区分大小写。
+        mov     eax, dword [rsi]
+        or      eax, 20202020h
+        cmp     eax, '-fas'
+        jne     .file
+        mov     al, byte [rsi+4]
+        or      al, 20h
+        cmp     al, 't'
+        jne     .file
+        mov     al, byte [rsi+5]
+        cmp     al, 0
+        je      .fastarg
+        cmp     al, ' '
+        je      .fastarg
+        jmp     .file
+.nf0:
         cmp     al, 'p'
         je      .patch
+        cmp     al, 'l'                ; -lowmem：输入/输出/历史按需提交
+        je      .lowmem
+        cmp     al, 'n'                ; -nocomp：只快速编译，长路径走解释器
+        je      .nocomp
+        cmp     al, 'a'                ; -aot=产物名：全量编译
+        je      .aotarg
+        cmp     al, 'f'                ; -fast：显式快速编译（默认）
+        je      .fastarg
+        cmp     al, 's'                ; -shared=N：多用户共用一个进程
+        je      .shared
+        jmp     .skiparg
+.lowmem: mov    qword [g_lowmem], 1
+        jmp     .skiparg
+.nocomp: mov    qword [g_nocomp], 1
+        jmp     .skiparg
+.aotarg:; 已由 v_aot_parse 处理。标志不占参数位，所以 r12 回退一格
+        dec     r12
+        jmp     .skiparg
+.fastarg:
+        dec     r12
+        jmp     .skiparg
+.shared: lea    rcx, [rsi+9]           ; 跳过 "-shared="
+        call    v_shared_parse
         jmp     .skiparg
 .patch: mov     qword [g_state+G_FLAG], 1
         add     rsi, 2
