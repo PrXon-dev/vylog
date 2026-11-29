@@ -533,6 +533,8 @@ v_aot_emit:
         sub     rsp, 0x68
 
         ; ---- 1. 静态表整段 JIT ----
+        call    v_qpc
+        mov     [g_aot_t0], rax
         mov     qword [g_jit_start], 0
         mov     rax, [g_hl_n]
         mov     [g_jit_end], rax
@@ -554,6 +556,8 @@ v_aot_emit:
         xor     eax, eax
         jmp     .ret
 .jitok:
+        call    v_qpc
+        mov     [g_aot_t1], rax
 
         ; ---- 2. 读自身镜像 ----
         call    v_self_path
@@ -639,12 +643,17 @@ v_aot_emit:
         rep movsb
 
         ; ---- 7. 写盘 ----
+        call    v_qpc
+        mov     [g_aot_t2], rax
         lea     rcx, [g_aot_path]
         mov     rdx, [g_aot_new]
         mov     r8, [g_aot_total]
         call    v_file_spew
         test    rax, rax
         jz      .ewrite
+
+        call    v_qpc
+        mov     [g_aot_t3], rax
 
         lea     rcx, [s_aot_ok]
         call    v_puts
@@ -660,6 +669,33 @@ v_aot_emit:
         call    v_kv
         lea     rcx, [s_aot_k3]
         mov     rdx, [g_aot_total]
+        call    v_kv
+
+        ; 编译分四段计时：JIT / 读镜像 / 加节铺块 / 写盘。
+        ; 「AOT 编译要多久」就是这四段之和，单报一个总数看不出该优化谁。
+        mov     rcx, [g_aot_t0]
+        mov     rdx, [g_aot_t1]
+        call    v_ns
+        mov     rdx, rax
+        lea     rcx, [s_aot_p1]
+        call    v_kv
+        mov     rcx, [g_aot_t1]
+        mov     rdx, [g_aot_t2]
+        call    v_ns
+        mov     rdx, rax
+        lea     rcx, [s_aot_p2]
+        call    v_kv
+        mov     rcx, [g_aot_t2]
+        mov     rdx, [g_aot_t3]
+        call    v_ns
+        mov     rdx, rax
+        lea     rcx, [s_aot_p3]
+        call    v_kv
+        mov     rcx, [g_aot_t0]
+        mov     rdx, [g_aot_t3]
+        call    v_ns
+        mov     rdx, rax
+        lea     rcx, [s_aot_p4]
         call    v_kv
         mov     eax, 1
         jmp     .ret
@@ -919,6 +955,10 @@ g_aot_rv        dq 0
 g_aot_cyc       dq 0
 g_aot_ns        dq 0
 g_aot_blkbuf    dq 0
+g_aot_t0        dq 0
+g_aot_t1        dq 0
+g_aot_t2        dq 0
+g_aot_t3        dq 0
 g_hdr_len       dq 0
 
 s_aot_ok        db 13,10,'[AOT] full compile -> ',0
@@ -926,6 +966,10 @@ s_aot_k1        db '  static cells',0
 s_aot_k2        db '  native bytes',0
 s_aot_k3        db '  image bytes',0
 s_aot_k4        db '  steps',0
+s_aot_p1        db '  t: jit (ns)',0
+s_aot_p2        db '  t: read image + add section (ns)',0
+s_aot_p3        db '  t: write image (ns)',0
+s_aot_p4        db '  t: total compile (ns)',0
 s_aot_nojit     db '[AOT] rejected: static part cannot be fully specialised, reason=',0
 s_aot_hint      db '  hint: this program creates cells at run time (emit/patch/jmpi);'
                 db ' use -fast so the interpreter handles it, or keep -aot out of the build',13,10,0
