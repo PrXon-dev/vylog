@@ -60,6 +60,7 @@ print s                            ; 60
 | `arr = [0] * 1000` | `var arr = [0]*1000` 不合法；用 `u8[1000]`（字节，全零）或 `w[1000]`（64 位字，全零） |
 | `u8 buf = 1` | 没有类型注解。`u8` 是数组种类：`var buf = u8[n]` |
 | `function f(x) {}` | **没有函数**。见第 3 节 |
+| `sys(1+0, ...)` | `sys` 的编号必须是字面量，见第 8 节 |
 | `jump @label` | 跳转只能 `jump <变量>`，标签要先 `t = cell(@label)` |
 
 `jump @skip` 会直接报 `expression expected`——这是设计如此：
