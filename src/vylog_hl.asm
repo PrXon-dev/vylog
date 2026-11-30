@@ -86,7 +86,12 @@ E_DUP       = 16
 E_LBLDUP    = 17
 E_LBLCOL    = 18
 E_SYSNO     = 19            ; sys() index out of range
-E_MAX       = 19
+E_SEGNAME   = 20
+E_SEGFULL   = 21
+E_SEGOPEN   = 22
+E_SEGDEP    = 23
+E_SEGMISMATCH = 24
+E_MAX       = 24
 
 ;---------------------------------------------------------------------
 ;  词法
@@ -2596,6 +2601,377 @@ hl_block:
         ret
 
 ; 顶层：读到文件尾为止
+;=====================================================================
+;  段：<name requires a, b>  ...  </name>
+;
+;  段 = 一张网格里的一段连续格子 + 一份显式的前置依赖清单。
+;  它解决的不是「怎么写」，是「怎么看」：一个几千行的程序，想看某段在
+;  干什么、依赖谁、改了会影响谁，不用从头读到尾。
+;
+;  三条约束，都是为了让段不变成第二个运行时：
+;
+;  1. 段是纯编译期的。只产生一张表（起始格、长度、依赖），运行时不
+;     多一格。没有入口、没有返回地址、没有生命周期。所以它不会把
+;     速度换成结构。
+;
+;  2. 依赖是声明的，不是推导的。编译器不去分析数据流猜「这段用了谁
+;     的变量」——那需要真实的别名分析，而现在这块地是空的。写
+;     requires 就是写注释，只不过这条注释能被检查。
+;
+;  3. 依赖不改变执行顺序。格子还是从 0 走到尾。requires 只回答「如果
+;     我改了这段，谁要重看」，不生成任何跳转。
+;
+;  开启 -seg 时在结尾打印整张段表。
+;=====================================================================
+;  -> rax = 段号；出错时置 g_hl_err 并返回 -1
+hl_segopen:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x20
+        inc     rsi                     ; skip '<'
+        call    hl_ws
+        call    hl_ident
+        test    rdx, rdx
+        jz      .ebadname
+        mov     r12, rax
+        mov     r13, rdx
+        call    hl_ws
+
+        mov     rax, [g_hl_nseg]
+        cmp     rax, HL_MAXSEG
+        jae     .efull
+        mov     r14, rax
+        imul    rbx, rax, SEG_SZ
+        lea     rbx, [g_hl_segtab+rbx]
+
+        mov     [rbx+SEG_NAME], r12
+        mov     [rbx+SEG_NLEN], r13
+        mov     rax, [g_hl_n]
+        mov     [rbx+SEG_START], rax
+        mov     rax, [g_hl_line]
+        mov     [rbx+SEG_LINE], rax
+        mov     qword [rbx+SEG_NDEP], 0
+        mov     qword [rbx+SEG_XJMP], 0
+        mov     qword [rbx+SEG_END], 0
+        xor     eax, eax
+.dp:    cmp     rax, HL_MAXDEP
+        jae     .dpd
+        mov     qword [rbx+SEG_DEPS+rax*8], -1
+        inc     rax
+        jmp     .dp
+.dpd:
+
+        ; ---- 可选 requires ----
+        xor     r15, r15                ; 依赖条数
+        cmp     byte [rsi], '>'
+        je      .push
+        mov     rcx, rsi
+        lea     r8, [kw_requires]
+        call    hl_kw_here
+        test    rax, rax
+        jz      .eropn
+        lea     rsi, [rsi+8]            ; len('requires')
+        call    hl_ws
+.dl:    call    hl_ident
+        test    rdx, rdx
+        jz      .eropn
+        mov     rcx, rax
+        mov     r8, rdx
+        ; 'none' 表示「没有前置依赖」，不记条数
+        mov     r9, 4
+        cmp     r8, r9
+        jne     .drec
+        cmp     byte [rcx], 'n'
+        jne     .drec
+        cmp     byte [rcx+1], 'o'
+        jne     .drec
+        cmp     byte [rcx+2], 'n'
+        jne     .drec
+        cmp     byte [rcx+3], 'e'
+        jne     .drec
+        jmp     .dnext
+.drec:  cmp     r15, HL_MAXDEP
+        jae     .edep
+        mov     [rbx+SEG_DEPS+r15*8], rcx       ; 先存名字指针
+        mov     [g_hl_segtmpl+r15*8], r8        ; 和长度
+        inc     r15
+.dnext: call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .dsep
+        inc     rsi
+        call    hl_ws
+        jmp     .dl
+.dsep:  mov     [rbx+SEG_NDEP], r15
+        cmp     byte [rsi], '>'
+        jne     .eropn
+
+.push:  inc     rsi                     ; skip '>'
+        mov     rax, [g_hl_depth]
+        cmp     rax, 16
+        jae     .edep
+        lea     rcx, [g_hl_segstack]
+        mov     [rcx+rax*8], r14
+        mov     [g_hl_seg], r14
+        inc     qword [g_hl_nseg]
+        inc     qword [g_hl_depth]
+        mov     rax, r14
+        jmp     .out
+
+.ebadname: mov  eax, E_SEGNAME
+        jmp     .err
+.efull: mov     eax, E_SEGFULL
+        jmp     .err
+.eropn: mov     eax, E_SEGOPEN
+        jmp     .err
+.edep:  mov     eax, E_SEGDEP
+.err:   call    hl_err
+        mov     rax, -1
+.out:   add     rsp, 0x20
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  </name>  —— 关段。名字必须和开段时一致，不一致是错误，不是警告：
+;  段名对不上通常意味着复制粘贴之后改了头没改尾，而这种错误在
+;  「只是注释」的语法里会静默留下一个错位的区间。
+;---------------------------------------------------------------------
+hl_segclose:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        sub     rsp, 0x20
+        inc     rsi                     ; skip '<'
+        inc     rsi                     ; skip '/'
+        call    hl_ws
+        call    hl_ident
+        test    rdx, rdx
+        jz      .eropn
+        mov     r12, rax
+        mov     r13, rdx
+        call    hl_ws
+        cmp     byte [rsi], '>'
+        jne     .eropn
+        inc     rsi
+
+        cmp     qword [g_hl_depth], 0
+        je      .eropn
+        dec     qword [g_hl_depth]
+        mov     rax, [g_hl_depth]
+        lea     rcx, [g_hl_segstack]
+        mov     r14, [rcx+rax*8]
+
+        imul    rbx, r14, SEG_SZ
+        lea     rbx, [g_hl_segtab+rbx]
+        mov     r8, [rbx+SEG_NLEN]
+        cmp     r8, r13
+        jne     .emism
+        mov     r9, [rbx+SEG_NAME]
+        xor     rax, rax
+.c:     cmp     rax, r13
+        jae     .cok
+        movzx   edx, byte [r9+rax]
+        movzx   ecx, byte [r12+rax]
+        cmp     edx, ecx
+        jne     .emism
+        inc     rax
+        jmp     .c
+.cok:   mov     rax, [g_hl_n]
+        mov     [rbx+SEG_END], rax
+
+        ; 回到外层段
+        cmp     qword [g_hl_depth], 0
+        je      .root
+        mov     rax, [g_hl_depth]
+        dec     rax
+        lea     rcx, [g_hl_segstack]
+        mov     rax, [rcx+rax*8]
+        mov     [g_hl_seg], rax
+        jmp     .ok
+.root:  mov     qword [g_hl_seg], 0
+.ok:    xor     eax, eax
+        jmp     .out
+.eropn: mov     eax, E_SEGOPEN
+        jmp     .err
+.emism: mov     eax, E_SEGMISMATCH
+.err:   call    hl_err
+        mov     rax, -1
+.out:   add     rsp, 0x20
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  rcx = 当前位置, r8 = 关键字 -> rax = 1/0。不吃掉任何输入。
+;  与 hl_kw 的区别：hl_kw 要求长度完全相等，这里已经在调用点
+;  保证了关键字后面跟的是空白，所以直接比对固定 8 个字节。
+;---------------------------------------------------------------------
+hl_kw_here:
+        xor     eax, eax
+        xor     r9, r9
+.c:     cmp     r9, 8
+        jae     .y
+        movzx   r10d, byte [r8+r9]
+        test    r10d, r10d
+        jz      .tail
+        movzx   r11d, byte [rcx+r9]
+        cmp     r10d, r11d
+        jne     .n
+        inc     r9
+        jmp     .c
+.tail:  ; 关键字已到尾部：后面必须是空白或 '>'
+        movzx   r10d, byte [rcx+r9]
+        cmp     r10d, ' '
+        je      .y
+        cmp     r10d, '>'
+        je      .y
+        cmp     r10d, 9
+        je      .y
+        jmp     .n
+.y:     mov     eax, 1
+.n:     ret
+
+;=====================================================================
+;  段表报表（-seg）
+;
+;  一屏看完：哪段、从第几格到第几格、依赖谁。这就是分段的全部价值。
+;  依赖名在这一步才解析成段号——顺序写在前面的段可以依赖后面的段，
+;  因为整张表已经收完了。
+;=====================================================================
+v_seg_report:
+        push    rbx
+        push    rbp
+        push    rsi
+        push    rdi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x28
+
+        cmp     qword [g_hl_nseg], 0
+        je      .out
+
+        lea     rcx, [s_seg_head]
+        call    v_puts
+
+        xor     r12, r12                ; 段号
+.sl:    cmp     r12, [g_hl_nseg]
+        jae     .sld
+        imul    rbx, r12, SEG_SZ
+        lea     rbx, [g_hl_segtab+rbx]
+
+        lea     rcx, [s_seg_ind]
+        call    v_puts
+        mov     rcx, r12
+        call    v_u64
+        lea     rcx, [s_seg_name]
+        call    v_puts
+        mov     rcx, [rbx+SEG_NAME]
+        mov     rdx, [rbx+SEG_NLEN]
+        call    v_write
+
+        lea     rcx, [s_seg_span]
+        call    v_puts
+        mov     rcx, [rbx+SEG_START]
+        call    v_u64
+        lea     rcx, [s_seg_dash]
+        call    v_puts
+        mov     rcx, [rbx+SEG_END]
+        call    v_u64
+        lea     rcx, [s_seg_cells]
+        call    v_puts
+        mov     rcx, [rbx+SEG_END]
+        sub     rcx, [rbx+SEG_START]
+        call    v_u64
+
+        ; ---- 依赖 ----
+        lea     rcx, [s_seg_req]
+        call    v_puts
+        xor     r13, r13
+        cmp     qword [rbx+SEG_NDEP], 0
+        jne     .dl
+        lea     rcx, [s_seg_none]
+        call    v_puts
+        jmp     .dle
+.dl:    cmp     r13, [rbx+SEG_NDEP]
+        jae     .dle
+        test    r13, r13
+        jz      .dnc
+        lea     rcx, [s_seg_comma]
+        call    v_puts
+.dnc:
+        mov     rdi, [rbx+SEG_DEPS+r13*8]   ; 名字指针
+        mov     r15, [g_hl_segtmpl+r13*8]   ; 长度
+        ; 按名查段号
+        xor     r14, r14
+.fl:    cmp     r14, [g_hl_nseg]
+        jae     .fmiss
+        imul    rbp, r14, SEG_SZ
+        lea     rbp, [g_hl_segtab+rbp]
+        cmp     [rbp+SEG_NLEN], r15
+        jne     .fnx
+        xor     rax, rax
+.fc:    cmp     rax, r15
+        jae     .fhit
+        mov     rcx, [rbp+SEG_NAME]
+        movzx   edx, byte [rcx+rax]
+        movzx   ecx, byte [rdi+rax]
+        cmp     edx, ecx
+        jne     .fnx
+        inc     rax
+        jmp     .fc
+.fnx:   inc     r14
+        jmp     .fl
+.fhit:  ; 依赖找到：打印名字
+        mov     rcx, rdi
+        mov     rdx, r15
+        call    v_write
+        jmp     .dn
+.fmiss: ; 依赖找不到：说明拼错了，或者依赖的段名不存在
+        mov     rcx, rdi
+        mov     rdx, r15
+        call    v_write
+        lea     rcx, [s_seg_umark]
+        call    v_puts
+.dn:    inc     r13
+        jmp     .dl
+.dle:   lea     rcx, [s_nl]
+        call    v_puts
+        inc     r12
+        jmp     .sl
+.sld:
+.out:   add     rsp, 0x28
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbp
+        pop     rbx
+        ret
+
+s_seg_head  db 13,10,'  ---- segments ----',13,10,0
+s_seg_ind   db '  #',0
+s_seg_name  db '  <',0
+s_seg_span  db '>  cells ',0
+s_seg_dash  db '..',0
+s_seg_cells db '  (',0
+s_seg_req   db ')  requires ',0
+s_seg_none  db 'none',0
+s_seg_comma db ', ',0
+s_seg_umark db '?',0
+
 hl_program:
         push    rbx
         sub     rsp, 0x20
@@ -2606,7 +2982,17 @@ hl_program:
         je      .out
         cmp     byte [rsi], '}'
         je      .stray
-        call    hl_stmt
+        ; æ®µåªçè¡é¦ç¬¬ä¸ä¸ªéç©ºç½å­ç¬¦ï¼è¡¨è¾¾å¼éç < æ°¸è¿å¨è¯­å¥åé¨ï¼
+        ; ä¸ä¼è¢« hl_program çå°ï¼æä»¥ä¸ä¼æè½¦ã
+        cmp     byte [rsi], '<'
+        jne     .stmt
+        cmp     byte [rsi+1], '/'
+        je      .segclose
+        call    hl_segopen
+        jmp     .l
+.segclose: call hl_segclose
+        jmp     .l
+.stmt:  call    hl_stmt
         jmp     .l
 .stray: mov     eax, E_RBRACE
         call    hl_err
@@ -3860,6 +4246,26 @@ v_compile_hl:
         call    hl_program
         cmp     qword [g_hl_err], 0
         jne     .fail
+        ; æªé­åçæ®µä¸è½éé»éè¿ï¼é£æå³åé¢å¨é¨ä»£ç é½è¢«å½è¿ä¸
+        ; ä¸ªå¤§æ®µï¼èæ®µè¡¨ä¸çèµ·æ¥è¿å¾æ­£å¸¸ã
+        cmp     qword [g_hl_depth], 0
+        je      .segok
+        ; æéè¯¯æåæåä¸ä¸ªæªé­åçæ®µå¤´ï¼èä¸æ¯æä»¶å¼å¤´ââ
+        ; æå°æä»¶å¼å¤´ç­äºåè¯äººãç¬¬ 1 è¡åºéãï¼é£æ¯åçº¿ç´¢ã
+        mov     eax, E_SEGOPEN
+        mov     rcx, [g_hl_depth]
+        cmp     rcx, 0
+        je      .segok
+        dec     rcx
+        lea     rdx, [g_hl_segstack]
+        mov     rcx, [rdx+rcx*8]
+        imul    rcx, rcx, SEG_SZ
+        lea     rdx, [g_hl_segtab+rcx]
+        mov     rcx, [rdx+SEG_LINE]
+        mov     [g_hl_errline], rcx
+        call    hl_err
+        jmp     .fail
+.segok:
 
         ; 收尾 halt
         mov     rcx, OP_HALT
@@ -3976,6 +4382,10 @@ v_is_hl:
         call    hl_ws
         cmp     byte [rsi], '@'
         je      .yes
+        ; æ®µå¤´ <name ...> ä¹æ¯é«å±è¯­æ³ï¼ä¸æ¾å®è¿æ¥ï¼
+        ; æºç ä¼è¢«å½ææ§æ±ç¼è¯­æ³ä¸¢ç»æ±ç¼å¨ã
+        cmp     byte [rsi], '<'
+        je      .yes
         call    hl_ident
         test    rdx, rdx
         jz      .no
@@ -4014,6 +4424,7 @@ v_is_hl:
         ret
 
 kw_else  db 'else',0
+kw_requires db 'requires',0
 kw_while db 'while',0
 kw_break db 'break',0
 kw_cont  db 'continue',0
@@ -4174,7 +4585,12 @@ v_phase_hl:
         lea     rcx, [s_k_hllab]
         mov     rdx, [g_hl_nlabel]
         call    v_kv
-        lea     rcx, [s_k_hldump]
+        ; 分段的话，先把段表打出来：名称、格区间、依赖。
+        ; 这就是分段的全部产物，运行时不消耗任何东西。
+        cmp     qword [g_segreport], 0
+        je      .noseg
+        call    v_seg_report
+.noseg: lea     rcx, [s_k_hldump]
         call    v_puts
 
         ; 前 16 格：格号 / 助记符 / A / B / NEXT / TTRUE / TFALSE

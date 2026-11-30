@@ -922,8 +922,18 @@ v_cmdline:
         je      .aotarg
         cmp     al, 'f'                ; -fast：显式快速编译（默认）
         je      .fastarg
-        cmp     al, 's'                ; -shared=N：多用户共用一个进程
-        je      .shared
+        cmp     al, 's'                ; -shared=N / -seg
+        jne     .not_s
+        ; -seg å -shared é½ä»¥ s å¼å¤´ï¼ç¬¬ 4 ä¸ªå­ç¬¦ææ¯åçç¹
+        ; ï¼-seg åé¢æ¯ç©ºç½ææä»¶åï¼-shared åé¢æ¯ '='ï¼ã
+        cmp     byte [rsi+4], 0
+        je      .segreport
+        cmp     byte [rsi+4], ' '
+        je      .segreport
+        cmp     byte [rsi+4], 9
+        je      .segreport
+        jmp     .shared
+.not_s:
         cmp     al, '-'                ; --ser：强制串行（A/B 对照）
         je      .serarg
         cmp     al, 'h'                ; -hotoff：关掉生成区热特化
@@ -934,6 +944,8 @@ v_cmdline:
         je      .bencharg
         cmp     al, 'o'                ; -ofs=N：JIT 代码基址固定偏移（布局 A/B）
         je      .padarg
+        cmp     al, 'e'                ; -seg：打印段表
+        je      .segreport
 .nobounds: mov qword [g_nobounds], 1
         
         jmp     .skiparg
@@ -942,6 +954,8 @@ v_cmdline:
 .nocomp: mov    qword [g_nocomp], 1
         jmp     .skiparg
 .hotoff: mov   qword [g_hot_off], 1
+        jmp     .skiparg
+.segreport: mov qword [g_segreport], 1
         jmp     .skiparg
 .dumpcode: mov qword [g_dumpcode], 1
         jmp     .skiparg

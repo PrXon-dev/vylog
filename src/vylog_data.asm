@@ -112,6 +112,7 @@ g_hot_bad1      dq -1
 g_hot_badst     dq 0
 g_hot_off       dq 0
 g_dumpcode      dq 0
+g_segreport     dq 0      ; -seg: 打印段表
 g_nocount       dq 0      ; -nocount：不发步数 lea（只用于 A/B，步数将失真）
 g_nobounds      dq 0      ; -nobounds：JIT 省掉环形掩码（越界行为未定义，同 C）
 g_hot_okn       dq 0

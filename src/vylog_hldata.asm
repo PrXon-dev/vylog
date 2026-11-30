@@ -10,6 +10,26 @@ section '.data' data readable writeable
 
 g_hl_src        dq 0
 g_hl_n          dq 0            ; 已发出的格数
+g_hl_seg        dq 0            ; 当前段号（0 = 未分段）
+g_hl_nseg       dq 0            ; 已定义的段数
+g_hl_segcur     dq 0            ; 段内游标：本段已发出的格数
+g_hl_segline    dq 0            ; 段头所在行
+g_hl_segname    dq 0            ; 段名（指针+长度）
+g_hl_segnlen    dq 0
+HL_MAXSEG       = 32
+HL_MAXDEP       = 8
+SEG_NAME        = 0             ; dq: 名字指针
+SEG_NLEN        = 8             ; dq: 名字长度
+SEG_START       = 16            ; dq: 起始格号
+SEG_END         = 24            ; dq: 结束格号（不含）
+SEG_LINE        = 32            ; dq: 头所在行
+SEG_NDEP        = 40            ; dq: requires 的条数
+SEG_DEPS        = 48            ; dq[HL_MAXDEP]: 依赖的段号（-1 = 未解析）
+SEG_XJMP        = 112           ; dq: 跳出本段的跳转数（诊断用）
+SEG_SZ          = 128
+g_hl_segtab     rb HL_MAXSEG*SEG_SZ
+g_hl_segstack   rq 16             ; 段嵌套栈（存段号）
+g_hl_segtmpl    rq HL_MAXDEP      ; requires 每条依赖的名字长度
 g_hl_nsyms      dq 0
 g_hl_nfix       dq 0
 g_hl_nlabel     dq 0
@@ -204,6 +224,7 @@ hl_msgs:
         dq e_lbrace, e_rbrace, e_rbrack, e_expr, e_cond
         dq e_undef, e_notarr, e_notsca, e_jump, e_op
         dq e_depth, e_dup, e_lbldup, e_lblcol, e_sysno
+        dq e_segname, e_segfull, e_segopen, e_segdep, e_segmism
 
 e_none   db 'no error',0
 e_cells  db 'too many cells',0
@@ -225,6 +246,11 @@ e_dup    db 'variable already defined',0
 e_lbldup db 'label defined twice: @',0
 e_lblcol db 'label needs a colon: @name:',0
 e_sysno  db 'sys() index must be a literal in 0..12',0
+e_segname  db 'segment needs a name: <name ...>',0
+e_segfull  db 'too many segments (max 32)',0
+e_segopen  db 'malformed segment header: expect <name> or <name requires a, b>',0
+e_segdep   db 'bad segment dependency list',0
+e_segmism  db 'segment close name does not match the open name',0
 
 s_hl_head   db 13,10,'compile error:',13,10,0
 s_hl_at     db '  line ',0
