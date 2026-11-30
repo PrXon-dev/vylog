@@ -459,6 +459,38 @@ jx_imulrm:
         mov     r8d, ecx
         jmp    je_d
 
+; imul r64, r/m64  r9 = reg field, r11 = rm field
+jx_imulbf:
+        call    jx_rexrb
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0xAF
+        call    je_b
+        mov     r8d, 0xC0
+        mov     eax, r9d
+        and     eax, 7
+        shl     eax, 3
+        or      r8d, eax
+        mov     eax, r11d
+        and     eax, 7
+        or      r8d, eax
+        jmp     je_b
+
+; imul r64, qword [rdi+disp32]   r9 = reg field, ecx = disp
+jx_imulbf_rm:
+        call    jx_rexr
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0xAF
+        call    je_b
+        mov     r8d, r9d
+        and     r8d, 7
+        shl     r8d, 3
+        or      r8d, 0x87
+        call    je_b
+        mov     r8d, ecx
+        jmp     je_d
+
 ; mov [rsi], r64    r9 = 源寄存器
 jx_movsi:
         call    jx_rexr
@@ -1049,6 +1081,21 @@ jx_ecx_imm:
         call    je_b
         mov     r8d, ecx
         jmp     je_d
+
+; mov rcx, imm64   （REX.W + B9 + imm64）
+; ecx/rdx = 64 位立即数，用 rdx 才不会截断
+jx_imm64_rcx:
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0xB9
+        call    je_b
+        mov     r8, rdx
+        jmp     je_q
+
+; REX.W (0x48) 单独发一个字节
+jx_rexw:
+        mov     r8d, 0x48
+        jmp     je_b
 
 ; and rcx, r12
 ; REX.W|R = 0x4C, NOT 0x4D: the B bit extends the rm field, and rm here
@@ -2030,12 +2077,20 @@ v_jit_compile:
         call    jx_acc
         jmp     .plain
 
-;----------------- addi A, imm32
+;----------------- addi A, imm64
+; 原来这里硬要求立即数放得进 imm32，否则整段窗口重回
+; 解释器。实测 `s = s + 0x2545F4914F6CDD1D` 就会触发。
+; imm32 范围内继续走短形式；超出时用一个临时位存器
+; 装 64 位立即数再加。当前没有空闲注册器
+; （rbx/rbp/r8/r10/r11/r13/r15 是槽池，r12 给地址掩码）
+; ，所以走一条直接写到槽居存的
+; 路：mov rcx, imm64 / add [slot], rcx。比原生多一次访存，
+; 但比「整段退回解释器」快一个数量级。
 .c_addi:
         mov     rdx, [r14+C_B]
         movsxd  rax, edx
         cmp     rax, rdx
-        jne     .why4
+        jne     .addi_wide
         ; ---- 相邻 addi 合并：addi A,k1 / addi A,k2 -> addi A,k1+k2 ----
         ; 格间合并的最简单形态。判据全在编译期：
         ;   - 下一格严格紧接（C_NEXT == 本格+1）
@@ -2128,12 +2183,49 @@ v_jit_compile:
         call    jx_rm
         jmp     .plain
 
+; addi A, imm64：立即数超出 imm32
+; mov rcx, imm64 ; add <slot>, rcx。不走内存
+; 磁码路径，因为 add [slot], rcx 要单独的 ModRM
+; 与 jx_rm 的编码不同（它的目标在 reg 域）。
+.addi_wide:
+        ; rdx 是立即数，但 jx_opnd 也用 rdx 回址址罢址，
+        ; 所以先落盘。
+                mov     [g_jit_res], rdx       ; 64 位立即数
+        mov     rax, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .addi_wide_mem
+        mov     [g_jit_aval], rdx      ; 寄存器号
+        mov     rdx, [g_jit_res]
+        call    jx_imm64_rcx           ; mov rcx, imm64
+        ; add r/m64, r64：目标在 rm 域（槽寄存器）
+        ; ，立即数在 reg 域（rcx）。
+        ; jx_rr 的 r9 = reg 域，r11 = rm 域，所以 r9=1、r11=槽。
+        mov     r9, 1                   ; rcx = 立即数
+        mov     r11, [g_jit_aval]      ; 槽寄存器 = 目标
+        mov     r10b, 0x01             ; add r/m64, r64
+        call    jx_rr
+        jmp     .plain
+.addi_wide_mem:
+        ; 槽在内存：add qword [基址+槽*8], rcx
+        ; 发 add r/m64, r64（0x01），reg 域 = rcx(1)，rm 域 = [rdi+slot*8]
+        call    jx_rexw
+        mov     r8d, 1
+        call    je_b
+        ; ModRM: mod=01 reg=001 rm=111 (基址 rdi) -> 0x4F；再跟 disp8
+        mov     r8d, 0x4F
+        call    je_b
+        mov     r8d, dword [r14+C_A]
+        shl     r8d, 3
+        call    je_b
+        jmp     .plain
+
 ;----------------- muli A, imm32
 .c_muli:
         mov     rdx, [r14+C_B]
         movsxd  rax, edx
         cmp     rax, rdx
-        jne     .why4
+        jne     .muli_wide
         ; 乘法两侧都是块内已知常量时，乘积在编译期算掉：
         ; 整格退化成一条 ldi。这是纯 DCE，不发任何运算指令。
         ; （加法/减法方向早就折了；乘法漏了，于是
@@ -2192,6 +2284,43 @@ v_jit_compile:
         mov     r9, r15                 ; modrm.reg = /0 inc  /1 dec
         mov     ecx, edx
         mov     r10b, 0xFF
+        call    jx_rm
+        jmp     .plain
+
+;----------------- muli A, imm64
+; imm64: imul r64,r/m64,imm32 cannot encode it, so load the constant
+; into rcx first. Register path avoids a store-back; memory path uses
+; imul r64, [rdi+disp] directly (0F AF /r allows a memory source).
+.muli_wide:
+        mov     [g_jit_res], rdx
+        mov     rcx, [r14+C_A]
+        call    jx_opnd
+        test    rax, rax
+        jz      .muli_wide_mem
+        mov     [g_jit_aval], rdx
+        mov     rdx, [g_jit_res]
+        call    jx_imm64_rcx
+        ; 0F AF /r: dest is the reg field, source is rm. So the slot
+        ; register goes in reg (r9) and rcx in rm (r11) -- the opposite
+        ; of the 01 /r used by add, where rm is the destination.
+        mov     r9, [g_jit_aval]
+        mov     r11, 1
+        call    jx_imulbf
+        jmp     .plain
+.muli_wide_mem:
+        mov     [g_jit_aval], rdx
+        mov     rdx, [g_jit_res]
+        call    jx_imm64_rcx
+        mov     r9, 0
+        mov     ecx, dword [g_jit_aval]
+        mov     r10b, 0x8B              ; mov rax, [rdi+disp]
+        call    jx_rm
+        mov     r9, 0
+        mov     r11, 1
+        call    jx_imulrr               ; rax *= rcx
+        mov     r9, 0
+        mov     ecx, dword [g_jit_aval]
+        mov     r10b, 0x89              ; mov [rdi+disp], rax
         call    jx_rm
         jmp     .plain
 
@@ -2402,7 +2531,7 @@ v_jit_compile:
         mov     rdx, [r14+C_TTRUE]
         movsxd  rax, edx
         cmp     rax, rdx
-        jne     .why4
+        jne     .maddi_wide
         mov     [g_jit_res], rdx
         ; A += B*imm。旧写法是「mov rax,B / imul rax,rax,imm / add A,rax」
         ; 三条；imul 的三操作数形式本来就能直接吃寄存器或内存操作数，
@@ -2450,6 +2579,22 @@ v_jit_compile:
 ;----------------- 内存类：r14 = 基址（掩码已编成 imm32）
 ; 生成代码只拿 rax / rcx / rdx 当临时寄存器，它们都不在寄存器池里，
 ; 所以内存类操作码不会和钉住的槽打架。
+
+;----------------- maddi A, B, imm64
+; A += B * imm64. Constant goes to rcx, B to rax, multiply, add back.
+.maddi_wide:
+        mov     [g_jit_res], rdx
+        mov     rcx, [r14+C_B]
+        call    jx_load_rax
+        mov     rdx, [g_jit_res]
+        call    jx_imm64_rcx
+        mov     r9, 0
+        mov     r11, 1
+        call    jx_imulbf
+        mov     rcx, [r14+C_A]
+        xor     r15, r15
+        call    jx_add_rax
+        jmp     .plain
 
 ; ldiw A: mem[A] = imm(B)
 .c_ldiw:
