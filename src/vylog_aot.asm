@@ -1117,7 +1117,7 @@ v_aot_boot:
         lea     rcx, [s_hl_sp]
         call    v_puts
 .od1:   mov     rcx, [rsi]
-        call    v_u64
+        call    v_i64
         add     rsi, 8
         inc     r14
         jmp     .od

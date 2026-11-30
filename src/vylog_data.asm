@@ -52,8 +52,32 @@ op_table:
         dq      h_btsi
         dq      h_btri
         dq      h_sys
+        dq      h_batch
+; 46..48
+        dq      h_fadd
+        dq      h_fsub
+        dq      h_fmul
+; 49..53
+        dq      h_fdiv
+        dq      h_faddi
+        dq      h_fmuli
+        dq      h_fsubi
+        dq      h_fdivi
+; 54..55
+        dq      h_ftoi
+        dq      h_itof
+; 56..57
+        dq      h_fout
+        dq      h_fouti
+; 58..59
+        dq      h_fneg
+        dq      h_fsqrt
+; 60..61
+        dq      h_flt
+        dq      h_flti
 
 g_state         dq 128 dup(?)
+g_fdig          rb 96            ; v_fmt_f64: 17 digits + exponent scratch
 g_wsadata       dq 64 dup(?)
 g_ctx           dq 0
 g_lowmem        dq 0   ; -lowmem: 输入/输出/历史都按需提交

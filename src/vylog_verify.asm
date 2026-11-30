@@ -119,6 +119,43 @@ hl_verify:
         je      .jmpi
         cmp     r13, OP_SYS
         je      .sys
+        cmp     r13, OP_BATCH
+        je      .batch
+        ; ---- f64 ops: same operand shapes as their integer twins ----
+        cmp     r13, OP_FADD
+        je      .rr
+        cmp     r13, OP_FSUB
+        je      .rr
+        cmp     r13, OP_FMUL
+        je      .rr
+        cmp     r13, OP_FDIV
+        je      .rr
+        cmp     r13, OP_FADDI
+        je      .ri
+        cmp     r13, OP_FMULI
+        je      .ri
+        cmp     r13, OP_FSUBI
+        je      .ri
+        cmp     r13, OP_FDIVI
+        je      .ri
+        cmp     r13, OP_FTOI
+        je      .r
+        cmp     r13, OP_ITOF
+        je      .r
+        cmp     r13, OP_FNEG
+        je      .r
+        cmp     r13, OP_FSQRT
+        je      .r
+        cmp     r13, OP_FOUT
+        je      .r
+        cmp     r13, OP_FLT
+        je      .cond
+        cmp     r13, OP_FLTI
+        je      .cond
+        ; fouti takes its value from C_B (an immediate bit pattern) and
+        ; has no slot operand, so only the next-cell bound applies.
+        cmp     r13, OP_FOUTI
+        je      .chknext
         ; nop / save / halt：无操作数约束
         jmp     .chknext
 
@@ -150,6 +187,21 @@ hl_verify:
         jmp     .chknext
 
 ; ---- sys: A=slot, B/TTRUE/TFALSE=slots ----
+.batch: mov     qword [g_vf_kind], VF_SLOT
+        call    vf_slot_a
+        jc      .bad
+        ; B = kernel id, immediate, must name a real kernel.
+        mov     rax, r15
+        cmp     rax, BF_COUNT
+        jae     .bad
+        ; TTRUE = descriptor word index, must be inside scratch and
+        ; must leave room for the whole 5-qword record.
+        mov     rax, [rbx+C_TTRUE]
+        add     rax, 5
+        cmp     rax, SCRATCH_W
+        jae     .badaddr
+        jmp     .chknext
+
 .sys:  mov     qword [g_vf_kind], VF_SLOT
         call    vf_slot_a
         jc      .bad

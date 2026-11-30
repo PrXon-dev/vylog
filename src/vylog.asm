@@ -122,7 +122,38 @@ OP_BTRI     = 43            ; A=值寄存器   B=基址  TTRUE=下标 -> bit = 0
 ; JIT leaves it to the interpreter: it touches the Win64 calling
 ; convention and stack alignment, so it is not inlinable arithmetic.
 OP_SYS      = 44
-OP_COUNT    = 45
+; ---- batch: the AVX2 extended core ----
+; A = slot receiving the result, B = kernel id (immediate),
+; TTRUE = word index of a 5-qword descriptor in scratch.
+; One cell = one hand-written AVX2 kernel over whole arrays. The grid
+; decides *whether* to crunch; the vector unit does the crunching.
+OP_BATCH    = 45
+; ---- 浮点（f64）：槽里放的是双精度位模式，运算走 SSE2 ----
+; 槽仍是 64 位，一个 qword 装一个 f64。加法用 addpd 而不是 addsd，
+; 因为 addpd 的延迟与吞吐都不比 addsd 差（同一条执行口），却让
+; 「两个槽各带一份无用高位」这件事变成无害；同时给将来双精度配对
+; 留了路。所有初等运算都是单指令，一格一次。
+OP_FADD     = 46            ; A = A + B      (addpd)
+OP_FSUB     = 47            ; A = A - B      (subpd)
+OP_FMUL     = 48            ; A = A * B      (mulpd)
+OP_FDIV     = 49            ; A = A / B      (divpd, 14-20 周期)
+OP_FADDI    = 50            ; A = A + imm      (imm = f64 位模式，写 C_B)
+OP_FMULI    = 51            ; A = A * imm
+OP_FSUBI    = 52            ; A = A - imm
+OP_FDIVI    = 53            ; A = A / imm
+OP_FTOI     = 54            ; A = (int)A      向零截断
+OP_ITOF     = 55            ; A = (double)A
+OP_FOUT     = 56            ; 按浮点格式输出槽 A
+OP_FOUTI    = 57            ; 输出立即数（C_B = 位模式）
+OP_FNEG     = 58            ; A = -A
+OP_FSQRT    = 59            ; A = sqrt(A)
+; ---- 浮点比较：与 LT 同构，真/假两个目标格号 ----
+; 必须走 ucomisd：NaN 参与任何比较都为「假」，而整数比较给不出这个语义。
+; 判定用 setb（CF=1 即 A < B 或无序），NaN 时 CF=1 会误判成「小于」，
+; 所以先 setnp 把无序排除掉。
+OP_FLT      = 60            ; A < B  (f64)
+OP_FLTI     = 61            ; A < imm (f64)
+OP_COUNT    = 62
 
 GEN_MAX     = 4096          ; 运行期最多能长出多少格（防止把表撑爆）
 JIT_HOT     = 1000          ; 同一 jmpi 目标跳进来多少次后尝试特化那段生成区
@@ -636,6 +667,24 @@ v_u64:
         add     rsp, 0x20
         pop     rbx
         ret
+
+; signed decimal: the language has one 64-bit integer type, so a
+; negative value must print with a leading '-' instead of wrapping to
+; ~1.8e19. Diagnostic counters only ever pass small positives, so they
+; can use this too.
+v_i64:
+        sub     rsp, 0x28
+        test    rcx, rcx
+        jns     .pos
+        push    rcx
+        lea     rcx, [s_minus]
+        call    v_puts
+        pop     rcx
+        neg     rcx
+.pos:   call    v_u64
+        add     rsp, 0x28
+        ret
+s_minus db '-',0
 
 v_hex:
         push    rbx

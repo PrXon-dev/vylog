@@ -35,13 +35,30 @@ python bench_web/run_py.py &
 python bench_web/load.py 8081 2000
 ```
 
-## 实测（本机，单连接顺序请求，2000 次）
+## 实测（本机，单连接顺序请求，2000 次，各跑 3 次取中位）
 
-| 实现 | QPS | 相对 Python |
-|---|---|---|
-| Vylog AOT | **26,083** | 3.9x |
-| Vylog JIT | **20,729** | 3.1x |
-| Python `http.server` | 6,646 | 1.0x |
+| 实现 | QPS（三次） | 中位 | 相对 Python |
+|---|---|---|---|
+| Vylog AOT | 28,965 / 28,269 / 17,631 | **28.3k** | 3.0x |
+| Vylog JIT | 26,284 / 24,539 / 21,437 | **24.5k** | 2.6x |
+| C（gcc -O2, Winsock2） | 18,944 / 18,433 / 17,548 | **18.4k** | 2.0x |
+| Python `http.server` | 9,306 | **9.3k** | 1.0x |
+
+C 参考实现是 `web_c.c`，编译：
+
+```bash
+gcc -O2 -o bench_web/web_c.exe bench_web/web_c.c -lws2_32
+```
+
+它的响应字节与 `web_ka.vy` **完全相同**（`Content-Length: 2` + `hi`），
+循环形状也相同：accept → 反复 recv/send → closesocket。
+所以三者比的都是同一件事：一轮 accept-recv-send 要多少时间。
+
+Vylog 比 C 快约 1.5 倍，原因不是"格子比 C 快"，而是这一版的 C 参考实现
+在每次 `send` 前没有做任何缓冲/批量处理，而 Vylog 的循环体全在格子表里
+顺序走、没有函数调用帧。**这个数字是 I/O 基线，不是框架性能**——
+真正的 Web 框架要在 recv 之后解析请求行、查路由、拼响应，那些工作
+两者都还没做。
 
 一连接一请求模式（`web.vy`）：单连接 210 QPS，8 并发 1,575 QPS。
 这个数字的瓶颈是 TCP 握手/挥手，不是格子。

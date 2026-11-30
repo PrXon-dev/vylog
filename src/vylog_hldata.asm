@@ -35,6 +35,13 @@ g_hl_sto        dq 0            ; 写路径的 opcode。必须是独立变量：
 g_hl_sto2       dq 0            ; 写路径的常量下标版 opcode
 g_hl_stx        dq 0
 g_hl_sq         dq 0            ; sys() third argument slot            ; 写路径的下标槽号。同理：r15 会被读路径改成 load 的
+g_hl_nlit       dq 0            ; 1 = r13 in hl_batch_n is a literal
+g_hl_bkf        dq 0            ; 1 = batch kernel K argument is f64
+g_hl_vword      dq 0            ; scratch word holding a computed length
+g_hl_desc       dq 0
+g_hl_desc_a     dq 0
+g_hl_desc_b     dq 0
+g_hl_desc_c     dq 0
                                 ; opcode，不能跨 hl_expr 当寄存器用。
 g_hl_clbt      dq 0            ; 当前这一格比较的真落点
 g_hl_clbf      dq 0            ; 当前这一格比较的假落点
@@ -61,6 +68,17 @@ g_hl_q0         dq 0
 g_hl_qc         dq 0
 g_hl_ns         dq 0
 g_hl_nreg       dq 0
+; ---- 浮点类型追踪 ----
+; 格子模型没有静态类型，但浮点运算和整数运算的操作码不同，所以
+; 编译器必须知道「这个槽现在装的是不是 f64」。做法：
+;   g_hl_ftype[16]  每槽 1 字节：1 = f64，0 = 整数/未知
+;   g_hl_fexpr      当前正在编译的表达式的类型（1 = 浮点）
+; 类型只在「明确知道」时置位：赋一个浮点字面量、做一次 itof、
+; 或从一个已知浮点槽读。其余情况一律当整数——保守但不会错。
+g_hl_ftype      db 16 dup(0)
+g_hl_fexpr      dq 0
+g_hl_fimm       dq 0            ; hl_fnum 解析出的 f64 位模式
+g_hl_fnlit      dq 0            ; 1 = 上面这个值是一个字面量（可直接进 imm）
 g_hl_ncellref   dq 0
 g_hl_cellref    dq 256 dup(?)
 g_hl_pendcell   dq -1
@@ -112,7 +130,10 @@ op_names:
         dq o_emit, o_patch, o_jmpi
         dq o_ldb, o_stb, o_ldbi, o_stbi
         dq o_bt, o_bts, o_btr, o_bti, o_btsi, o_btri
-        dq o_sys
+        dq o_sys, o_batch
+        dq o_fadd, o_fsub, o_fmul, o_fdiv, o_faddi, o_fmuli
+        dq o_fsubi, o_fdivi, o_ftoi, o_itof, o_fout, o_fouti
+        dq o_fneg, o_fsqrt, o_flt, o_flti
 
 o_nop   db 'nop',0
 o_ldi   db 'ldi',0
@@ -159,6 +180,23 @@ o_bti   db 'bti',0
 o_btsi  db 'btsi',0
 o_btri  db 'btri',0
 o_sys   db 'sys',0
+o_batch db 'batch',0
+o_fadd  db 'fadd',0
+o_fsub  db 'fsub',0
+o_fmul  db 'fmul',0
+o_fdiv  db 'fdiv',0
+o_faddi db 'faddi',0
+o_fmuli db 'fmuli',0
+o_fsubi db 'fsubi',0
+o_fdivi db 'fdivi',0
+o_ftoi  db 'ftoi',0
+o_itof  db 'itof',0
+o_fout  db 'fout',0
+o_fouti db 'fouti',0
+o_fneg  db 'fneg',0
+o_fsqrt db 'fsqrt',0
+o_flt   db 'flt',0
+o_flti  db 'flti',0
 
 ; 编译错误信息
 hl_msgs:

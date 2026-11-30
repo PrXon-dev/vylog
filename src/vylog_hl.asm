@@ -19,12 +19,13 @@
 ;  每条检查都是 O(1)，因为结构是扁平的：没有作用域树、没有指针图。
 ;=====================================================================
 
-HL_RECSZ    = 48
+HL_RECSZ    = 56
 HL_NAME     = 0
 HL_LEN      = 16
 HL_KIND     = 24
 HL_ADDR     = 32
 HL_SIZE     = 40
+HL_FT       = 48            ; 1 = this variable holds an f64 bit pattern
 
 KIND_SCALAR = 1
 KIND_ARRAY  = 2
@@ -209,6 +210,21 @@ hl_num:
 
 ; rcx=ptr rdx=len r8=cstr -> rax=1/0     （clobber r9,r10,rax）
 hl_kw:
+        ; The token length has to match the keyword length exactly.
+        ; Without this, `fsumv` matched `sumv`: the loop below compares
+        ; only keyword-length bytes, so a longer token whose tail equals
+        ; a shorter keyword was accepted and then blew up in the argument
+        ; parser with a misleading message.
+        xor     r9, r9
+        push    r11
+        mov     r11, r8
+.len:   cmp     byte [r11+r9], 0
+        je      .lene
+        inc     r9
+        jmp     .len
+.lene:  pop     r11
+        cmp     r9, rdx
+        jne     .no
         xor     r9, r9
 .c:     cmp     r9, rdx
         jae     .e
@@ -239,6 +255,28 @@ hl_err:
         mov     [g_hl_errline], rcx
         mov     [g_hl_errpos], rsi
 .o:     ret
+
+;---------------------------------------------------------------------
+;  rbx = symbol record, g_hl_fexpr = was the value a float?
+;  Records the type so later reads know how to interpret the slot.
+;---------------------------------------------------------------------
+hl_setft:
+        push    rax
+        push    rcx
+        movzx   eax, byte [g_hl_fexpr]
+        movzx   ecx, byte [rbx+HL_FT]
+        test    eax, eax
+        jnz     .f1
+        ; an integer expression assigned to a float variable keeps the
+        ; float tag: `x = 0` after `var x = 1.5` must not turn it back
+        ; into an integer slot.
+        test    ecx, ecx
+        jnz     .done
+        jmp     .done
+.f1:    mov     qword [rbx+HL_FT], 1
+.done:  pop     rcx
+        pop     rax
+        ret
 
 ;---------------------------------------------------------------------
 ;  符号表：名字在编译期就消失，只留地址常数
@@ -315,6 +353,7 @@ hl_symdef:
         mov     [rbx+HL_KIND], r8
         mov     [rbx+HL_ADDR], r9
         mov     [rbx+HL_SIZE], r10
+        mov     qword [rbx+HL_FT], 0
         inc     qword [g_hl_nsyms]
         mov     rax, rbx
         jmp     .o
@@ -436,12 +475,21 @@ hl_atom_reg:
         push    r12
         mov     r12, rsi
         call    hl_ws
+        ; 首字符必须是标识符字符（_ / A-Z / a-z），而不是只认小写字母。
+        ; 用户变量常写成 N / COUNT 这种，早先只判 'a'..'z'，大写名
+        ; 一律当作「不是寄存器」，退回整表达式路径，槽号就对不上了。
         movzx   eax, byte [rsi]
+        cmp     al, '_'
+        je      .go
+        cmp     al, 'A'
+        jb      .no
+        cmp     al, 'Z'
+        jbe     .go
         cmp     al, 'a'
         jb      .no
         cmp     al, 'z'
         ja      .no
-        call    hl_ident
+.go:    call    hl_ident
         test    rdx, rdx
         jz      .no
         mov     rcx, rax
@@ -470,6 +518,19 @@ hl_expr:
         push    r14
         sub     rsp    , 0x20
         mov     r12, rdi
+        ; hl_term's own cleanup can rewind the pool past what the caller
+        ; allocated (it frees its temporaries with hl_tfree, which is a
+        ; bare decrement). Remember the depth we were called at and
+        ; restore it on the way out, so a caller's live temp is never
+        ; handed out again.
+        mov     rax, [g_hl_tmp]
+        mov     [rsp+0x18], rax
+        ; 表达式类型从零开始推断：hl_atom 遇到浮点字面量会把它置 1。
+        ; 用栈帧保存，是为了支持嵌套表达式（a = (b + 1.5) * 2）——
+        ; 内层结束时恢复外层的判断，不能互相污染。
+        mov     rax, [g_hl_fexpr]
+        mov     [rsp+0x10], rax
+        mov     qword [g_hl_fexpr], 0
         call    hl_term
         call    hl_ws
 .l:     cmp     qword [g_hl_err], 0
@@ -509,7 +570,13 @@ hl_expr:
         cmp     r13b, '-'
         jne     .e1
         mov     rcx, OP_SUB
-.e1:    mov     r8, r12
+.e1:    cmp     qword [g_hl_fexpr], 0
+        je      .e1i
+        mov     rcx, OP_FADD
+        cmp     r13b, '-'
+        jne     .e1i
+        mov     rcx, OP_FSUB
+.e1i:   mov     r8, r12
         mov     r9, [rsp+0x08]
         call    hl_emit
         call    hl_ws
@@ -522,6 +589,29 @@ hl_expr:
         cmp     al, '9'
         ja      .gt
         mov     r14, rsi
+        ; 先试浮点字面量：x + 2.25 必须是一次 faddi，
+        ; 而不是把 2.25 截成 2（那正是「静默错误结果」的典型来源）。
+        call    hl_fnum
+        test    rdx, rdx
+        jz      .intimm
+        mov     rbx, rax                ; f64 位模式
+        mov     qword [g_hl_fexpr], 1
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '*'
+        je      .rollback
+        cmp     al, '/'
+        je      .rollback
+        mov     rcx, OP_FADDI
+        cmp     r13b, '-'
+        jne     .fimm1
+        mov     rcx, OP_FSUBI
+.fimm1: mov     r8, r12
+        mov     r9, rbx
+        call    hl_emit
+        jmp     .l
+.intimm:
+        mov     rsi, r14
         call    hl_num
         mov     rbx, rax                ; 立即数
         call    hl_ws
@@ -533,7 +623,10 @@ hl_expr:
         cmp     r13b, '-'
         je      .subimm
         mov     rcx, OP_ADDI
-        mov     r8, r12
+        cmp     qword [g_hl_fexpr], 0
+        je      .e3i
+        mov     rcx, OP_FADDI
+.e3i:   mov     r8, r12
         mov     r9, rbx
         call    hl_emit
         jmp     .l
@@ -562,12 +655,26 @@ hl_expr:
         cmp     r13b, '-'
         jne     .e2
         mov     rcx, OP_SUB
-.e2:    mov     r8, r12
+.e2:    cmp     qword [g_hl_fexpr], 0
+        je      .e2i
+        mov     rcx, OP_FADD
+        cmp     r13b, '-'
+        jne     .e2i
+        mov     rcx, OP_FSUB
+.e2i:   mov     r8, r12
         mov     r9, rbx
         call    hl_emit
         call    hl_tfree
         jmp     .l
-.out:   add     rsp, 0x20
+.out:   mov     rax, [rsp+0x18]
+        mov     [g_hl_tmp], rax
+        ; 恢复调用方的表达式类型（嵌套表达式的层次语义）
+        mov     rax, [rsp+0x10]
+        cmp     qword [g_hl_fexpr], 0
+        jne     .keepf
+        mov     [g_hl_fexpr], rax
+.keepf:
+        add     rsp, 0x20
         pop     r14
         pop     r13
         pop     r12
@@ -714,7 +821,18 @@ hl_term:
         call    hl_atom_reg
         cmp     rax, -1
         je      .gen
-        mov     rcx, r13
+        cmp     qword [g_hl_fexpr], 0
+        je      .mulr
+        mov     rcx, OP_FMUL
+        cmp     r13, OP_DIV
+        jne     .mulrd
+        mov     rcx, OP_FDIV
+.mulrd: mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        call    hl_ws
+        jmp     .l
+.mulr:  mov     rcx, r13
         mov     r8, r12
         mov     r9, rax
         call    hl_emit
@@ -769,7 +887,10 @@ hl_term:
         jmp     .genfull
 .okmi:  pop     rax
         mov     rcx, [rsp+0x18]
-        mov     r8, r12
+        cmp     qword [g_hl_fexpr], 0
+        je      .okmii
+        mov     rcx, OP_FMULI
+.okmii: mov     r8, r12
         mov     r9, rax
         call    hl_emit
         call    hl_ws
@@ -781,7 +902,13 @@ hl_term:
         call    hl_atom
         call    hl_ws
         mov     rcx, r13
-        mov     r8, r12
+        cmp     qword [g_hl_fexpr], 0
+        je      .gfi
+        mov     rcx, OP_FMUL
+        cmp     r13, OP_DIV
+        jne     .gfi
+        mov     rcx, OP_FDIV
+.gfi:   mov     r8, r12
         mov     r9, rbx
         call    hl_emit
         call    hl_tfree
@@ -804,15 +931,93 @@ hl_atom:
         movzx   eax, byte [rsi]
         cmp     al, '('
         je      .paren
+        cmp     al, '-'
+        je      .uneg
         cmp     al, '0'
         jb      .ident
         cmp     al, '9'
         ja      .ident
-        ; ---- 数字 ----
+        ; ---- 数字：先试浮点，带小数点/指数才算 ----
+        ; hl_fnum 在不是浮点字面量时回退 rsi，所以这里可以无条件先问它。
+        mov     rbx, rsi
+        call    hl_fnum
+        test    rdx, rdx
+        jz      .intlit
+        ; 浮点字面量：直接以位模式写进槽，一格 ldi 完成。
+        ; 不需要「先装常量再转换」——位模式本身就是最终表示。
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        movzx   eax, r12b
+        mov     byte [g_hl_ftype+rax], 1
+        mov     qword [g_hl_fexpr], 1
+        jmp     .out
+.intlit:
+        mov     rsi, rbx
+        ; ---- 整数 ----
         call    hl_num
         mov     rcx, OP_LDI
         mov     r8, r12
         mov     r9, rax
+        call    hl_emit
+        jmp     .out
+; ---- unary minus ----
+; -x is not an operator in the cell table for integers: two cells
+; (ldi t,0 / sub t,x) express it without a new opcode, so the opcode
+; numbering and op_table stay untouched. For floats a single fneg
+; does it, and fneg is also the correct form for -0.0.
+.uneg:  inc     rsi
+        call    hl_ws
+        cmp     byte [rsi], '0'
+        jb      .unegx
+        cmp     byte [rsi], '9'
+        ja      .unegx
+        ; negative literal: parse it as a positive one, then negate
+        mov     rbx, rsi
+        call    hl_fnum
+        test    rdx, rdx
+        jz      .unegi
+        mov     rcx, 0x8000000000000000
+        xor     rax, rcx
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        movzx   eax, r12b
+        mov     byte [g_hl_ftype+rax], 1
+        mov     qword [g_hl_fexpr], 1
+        jmp     .out
+.unegi: mov     rsi, rbx
+        call    hl_num
+        neg     rax
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        mov     r9, rax
+        call    hl_emit
+        jmp     .out
+.unegx: ; -<expr>: compute into the destination, then negate in place
+        mov     rdi, r12
+        call    hl_atom
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        cmp     qword [g_hl_fexpr], 0
+        je      .unegin
+        mov     rcx, OP_FNEG
+        mov     r8, r12
+        xor     r9d, r9d
+        call    hl_emit
+        jmp     .out
+.unegin:
+        mov     rcx, OP_LDI
+        mov     r8, r12
+        xor     r9d, r9d
+        call    hl_emit
+        ; dst = 0 - dst, so the operand has to be the destination
+        ; while it is still live: build a temp that aliases it.
+        mov     rcx, OP_SUB
+        mov     r8, r12
+        mov     r9, r12
         call    hl_emit
         jmp     .out
 .paren: inc     rsi
@@ -897,6 +1102,9 @@ hl_atom:
         inc     qword [g_hl_ncellref]
         jmp     .out
 .notcell:
+        call    hl_try_batch
+        cmp     rax, 1
+        je      .out
         ; `emit(op, a, b)` 是运行期造格子的原子，不是变量名
         mov     rcx, [g_hl_tname]
         mov     rdx, [g_hl_tlen]
@@ -960,6 +1168,14 @@ hl_atom:
         test    rax, rax
         jz      .undef
         mov     rbx, rax
+        ; Reading a variable that holds an f64 bit pattern makes the
+        ; whole expression float. Without this, `b = b / a` (two plain
+        ; variables, no literal) falls into the integer branch and
+        ; emits div on bit patterns -- 4.0 came out as 4.9e-324.
+        cmp     qword [rbx+HL_FT], 0
+        je      .notfvar
+        mov     qword [g_hl_fexpr], 1
+.notfvar:
         call    hl_ws
         cmp     qword [rbx+HL_KIND], KIND_REG
         je      .regv
@@ -992,7 +1208,7 @@ hl_atom:
         je      .notsca
         mov     rax, [rbx+HL_ADDR]
         cmp     rax, r12
-        je      .out                    ; 已在目标寄存器，无需动作
+        je      .out                    ; already in the destination
         mov     rcx, OP_MOV
         mov     r8, r12
         mov     r9, rax
@@ -1147,6 +1363,7 @@ hl_atom:
         call    hl_emit
         call    hl_tfree
         jmp     .out
+.undefined:
 .undef: mov     eax, E_UNDEF
         jmp     .err
 .notarr: mov    eax, E_NOTARR
@@ -1384,6 +1601,584 @@ hl_sysatom:
         pop     r15
         pop     r14
         pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  Array builtins -- the batch core's language surface
+;
+;    sumv(a,n)  dotv(a,b,n)  addv(c,a,b,n)  am2v(c,a,b,n)  mulv(c,a,b,n)
+;    axpyv(c,a,k,n)  maddv(c,a,b,n)  matmul(c,a,b,n)
+;    minv(a,n)  maxv(a,n)  absv(c,a,n)
+;
+;  Each emits ONE cell: allocate five scratch words for the descriptor,
+;  fill them with ldi, then a single OP_BATCH. A loop over 50k elements
+;  becomes one grid step -- the vector unit does the walking.
+;
+;  Base addresses must be array names. A computed base still works via
+;  emit(batch, ...), but the descriptor has to be filled by hand then;
+;  this is the fast path for the common shape.
+;
+;  Sets rax = 1 when handled, 0 when the name is not a builtin (the
+;  caller then falls through to emit / sys / variable).
+;---------------------------------------------------------------------
+hl_try_batch:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x20
+        mov     r12, rdi                ; destination slot
+        xor     r15, r15                ; kernel id
+        ; Every temp allocated below is released by .ret, which rewinds the
+        ; pool to this depth. It lives in the frame, not in a global:
+        ; hl_batch_n -> hl_expr -> hl_atom -> hl_try_batch re-enters this
+        ; routine, and a global would be overwritten by the nested call,
+        ; leaking two temps per `batch` whose length is an expression.
+        mov     rax, [g_hl_tmp]
+        mov     [rsp+0x08], rax
+        lea     rbx, [kw_sumv]
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        mov     r8, rbx
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 1
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_dotv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 2
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_addv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 3
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_am2v]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 4
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_mulv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 5
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_axpyv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 6
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_matmul]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 7
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_minv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 8
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_maxv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 10
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_maddv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        mov     r15, 9
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_absv]
+        call    hl_kw
+        test    rax, rax
+        jnz     .have
+        ; ---- f64 kernels: the same five descriptor shapes as the
+        ; integer ones, only the numbers differ. kf_* read the same D_*
+        ; layout, so the front end needs nothing float-specific beyond
+        ; the names and one form per signature.
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_fsumv]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd11
+        mov     r15, 11
+        jmp     .have
+.nkd11:
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_fdotv]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd12
+        mov     r15, 12
+        jmp     .have
+.nkd12:
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_faddv]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd13
+        mov     r15, 13
+        jmp     .have
+.nkd13:
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_fmulv]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd14
+        mov     r15, 14
+        jmp     .have
+.nkd14:
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_fsaxpy]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd15
+        mov     r15, 15
+        jmp     .have
+.nkd15:
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_fscalev]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd16
+        mov     r15, 16
+        jmp     .have
+.nkd16:
+        mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_fmaddv]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd17
+        mov     r15, 17
+        jmp     .have
+.nkd17:
+        xor     eax, eax
+        jmp     .ret
+.have:
+        call    hl_ws
+        cmp     byte [rsi], '('
+        jne     .no
+        inc     rsi
+        ; ---- five descriptor words, then the argument list ----
+        ; The descriptor lives in scratch, so every field is written with
+        ; `sta`, whose operands are  A = source slot,  B = absolute word.
+        ; Getting those two the other way round is silent: the cell stays
+        ; structurally legal, the descriptor just holds slot numbers.
+        mov     rax, [g_hl_word]
+        lea     rcx, [rax+5]
+        cmp     rcx, SCRATCH_W-1
+        jae     .nomem
+        mov     [g_hl_word], rcx
+        mov     [g_hl_desc], rax
+
+        ; ---- pick the argument shape of this kernel ----
+        ;   A  (a, n)        sumv minv maxv
+        ;   B  (a, b, n)     dotv
+        ;   C  (c, a, b, n)  addv am2v mulv matmul maddv
+        ;   D  (c, a, k, n)  axpyv
+        ;   E  (c, a, n)     absv
+        cmp     r15, 1
+        je      .formB
+        cmp     r15, 5
+        je      .formD
+        cmp     r15, 9
+        je      .formE
+        cmp     r15, 0
+        je      .formA
+        cmp     r15, 7
+        je      .formA
+        cmp     r15, 8
+        je      .formA
+        cmp     r15, 11              ; fsumv   (a, n)
+        je      .formA
+        cmp     r15, 12              ; fdotv   (a, b, n)
+        je      .formB
+        cmp     r15, 15              ; fsaxpy  (c, a, k, n)
+        je      .formD
+        cmp     r15, 16              ; fscalev (c, a, k, n)
+        je      .formD
+        jmp     .formC               ; faddv fmulv fmaddv
+
+;--------------------------- shape parsing ---------------------------
+.formA: call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        xor     edx, edx
+        call    hl_desc_put            ; D_A
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_batch_n
+        test    rax, rax
+        jz      .no
+        mov     edx, 3
+        call    hl_desc_put            ; D_N
+        jmp     .emit
+
+.formB: call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        xor     edx, edx
+        call    hl_desc_put            ; D_A
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        mov     edx, 1
+        call    hl_desc_put            ; D_B
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_batch_n
+        test    rax, rax
+        jz      .no
+        mov     edx, 3
+        call    hl_desc_put            ; D_N
+        jmp     .emit
+
+.formC: call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        mov     edx, 2
+        call    hl_desc_put            ; D_C
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        xor     edx, edx
+        call    hl_desc_put            ; D_A
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        mov     edx, 1
+        call    hl_desc_put            ; D_B
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_batch_n
+        test    rax, rax
+        jz      .no
+        mov     edx, 3
+        call    hl_desc_put            ; D_N
+        jmp     .emit
+
+.formD: mov     qword [g_hl_bkf], 0
+        cmp     r15, 15                 ; fsaxpy
+        je      .formDf
+        cmp     r15, 16                 ; fscalev
+        je      .formDf
+        jmp     .formDg
+.formDf: mov    qword [g_hl_bkf], 1
+.formDg: call   hl_desc_base
+        test    rax, rax
+        jz      .no
+        mov     edx, 2
+        call    hl_desc_put            ; D_C
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        xor     edx, edx
+        call    hl_desc_put            ; D_A
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_batch_n             ; the scalar k
+        test    rax, rax
+        jz      .no
+        mov     edx, 4
+        call    hl_desc_put            ; D_K
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_batch_n
+        test    rax, rax
+        jz      .no
+        mov     edx, 3
+        call    hl_desc_put            ; D_N
+        jmp     .emit
+
+.formE: call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        mov     edx, 2
+        call    hl_desc_put            ; D_C
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_desc_base
+        test    rax, rax
+        jz      .no
+        xor     edx, edx
+        call    hl_desc_put            ; D_A
+        call    hl_comma
+        test    rax, rax
+        jz      .no
+        call    hl_batch_n
+        test    rax, rax
+        jz      .no
+        mov     edx, 3
+        call    hl_desc_put            ; D_N
+        jmp     .emit
+
+.emit:          call    hl_ws
+        cmp     byte [rsi], ')'
+        jne     .brack
+        inc     rsi
+        mov     rcx, OP_BATCH
+        mov     r8, r12
+        mov     r9, r15
+        call    hl_emit
+        test    rax, rax
+        jz      .no
+        mov     rcx, [g_hl_desc]
+        mov     [rax+C_TTRUE], rcx
+        mov     eax, 1
+        jmp     .ret
+.no:    xor     eax, eax
+        jmp     .ret
+.brack: mov     eax, E_RBRACK
+        call    hl_err
+        xor     eax, eax
+        jmp     .ret
+.nomem: mov     eax, E_MEM
+        call    hl_err
+        xor     eax, eax
+.ret:           mov     rcx, [rsp+0x08]
+        mov     [g_hl_tmp], rcx
+        add     rsp, 0x20
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  hl_comma -- skip a ',' and the whitespace around it.
+;  rax = 1 on success, 0 when the argument list ends early.
+;---------------------------------------------------------------------
+hl_comma:
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .no
+        inc     rsi
+        call    hl_ws
+        mov     eax, 1
+        ret
+.no:    xor     eax, eax
+        ret
+
+;---------------------------------------------------------------------
+;  hl_desc_base -- read an array NAME at rsi.
+;  rax = 1 and r13 = its word index on success; 0 without consuming
+;  input otherwise.
+;
+;  Deliberately name-only: `a[i]` is a load, not a base. A computed base
+;  still works through emit(batch, ...), with the descriptor filled by
+;  hand.
+;---------------------------------------------------------------------
+hl_desc_base:
+        push    rbx
+        mov     r13, rsi
+        call    hl_ws
+        call    hl_ident
+        test    rdx, rdx
+        jz      .no
+        mov     rcx, rax
+        call    hl_symfind
+        test    rax, rax
+        jz      .no
+        mov     rbx, rax
+        call    hl_ws
+        cmp     byte [rsi], '['
+        je      .no
+        mov     rax, [rbx+HL_KIND]
+        cmp     rax, KIND_ARRAY
+        jne     .no
+        mov     r13, [rbx+HL_ADDR]
+        mov     qword [g_hl_nlit], 1    ; a base is always a constant
+        mov     eax, 1
+        pop     rbx
+        ret
+.no:    mov     rsi, r13
+        xor     eax, eax
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  hl_batch_n -- read a length or scalar operand.
+;  Value lands in r13; g_hl_nlit = 1 when r13 is a literal, 0 when it is
+;  the number of a slot that already holds the value.
+;
+;  Anything that is not a bare literal goes through the normal expression
+;  path into a temp slot, so `sumv(a, N)`, `sumv(a, n+n)` and
+;  `sumv(a, 50000)` all work. The temp goes back to the pool at .ret.
+;---------------------------------------------------------------------
+hl_batch_n:
+        push    rbx
+        push    r15
+        mov     r14, rsi
+        call    hl_ws
+        ; 字面量，允许一个前导负号：axpyv(c, a, -5, n)
+        ; 负斜率是这个内核的常规用法（反向累加、递减），没理由为了一个
+        ; 常数逼用户先写 `var k = -5`。回退点 r14 在跳过负号之前，
+        ; 所以解析失败时整段（含负号）原样回滚。
+        xor     r15d, r15d              ; 负号标记
+        cmp     byte [rsi], '-'
+        jne     .nk
+        mov     r15d, 1
+        inc     rsi
+        call    hl_ws
+.nk:    movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .gen
+        cmp     al, '9'
+        ja      .gen
+        ; a literal -- but only if nothing follows that would make it part
+        ; of a larger expression (a+1, 3*N, ...)
+        ; fsaxpy/fscalev take k as an f64, so their scalar literal
+        ; must be parsed as one. hl_num would read `2.0` as the integer
+        ; 2 and the kernel would then use 5e-324 as the multiplier --
+        ; silently, because the bit pattern is a perfectly good double.
+        mov     rbx, rsi
+        cmp     qword [g_hl_bkf], 0
+        je      .intlit
+        call    hl_fnum
+        test    rdx, rdx
+        jz      .intlit
+        mov     r13, rax
+        test    r15d, r15d
+        jz      .lit
+        mov     rcx, 0x8000000000000000
+        xor     r13, rcx
+        jmp     .lit
+.intlit:
+        mov     rsi, rbx
+        call    hl_num
+        mov     r13, rax
+        test    r15d, r15d
+        jz      .lit
+        neg     r13
+.lit:
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '+'
+        je      .back
+        cmp     al, '-'
+        je      .back
+        cmp     al, '*'
+        je      .back
+        cmp     al, '/'
+        je      .back
+        cmp     al, '%'
+        je      .back
+        mov     qword [g_hl_nlit], 1
+        mov     eax, 1
+        pop     r15
+        pop     rbx
+        ret
+.back:  mov     rsi, r14
+.gen:   mov     rsi, r14
+        call    hl_talloc
+        mov     rbx, rax
+        mov     rdi, rbx
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .no
+        ; rbx holds the temp that carries the value. It has to survive
+        ; until hl_desc_put stores it, so record the pool depth at that
+        ; point and let .ret rewind to it -- hl_expr inside allocated its
+        ; own nested temps, and every one of those is dead by now.
+        mov     r13, rbx
+        mov     qword [g_hl_nlit], 0
+        mov     eax, 1
+        pop     r15
+        pop     rbx
+        ret
+.no:    mov     rsi, r14
+        xor     eax, eax
+        pop     r15
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  hl_desc_put -- write one descriptor field.
+;
+;  in: rdx = field offset (0..4), r13 = value, g_hl_nlit says whether the
+;  value is a constant or a slot number. The descriptor word is always
+;  g_hl_desc.
+;
+;  `sta` is  mem[B] = slot[A].  So a constant needs an `ldi` into a temp
+;  first, and a value that already sits in a slot is a single `sta`.
+;---------------------------------------------------------------------
+hl_desc_put:
+        push    rbx
+        push    r12
+        push    r14
+        mov     r12, rdx                ; field offset
+        cmp     qword [g_hl_nlit], 0
+        je      .slot
+        ; ---- constant: ldi t, value ; sta t -> [desc+field] ----
+        call    hl_talloc
+        mov     r14, rax
+        mov     rcx, OP_LDI
+        mov     r8, r14
+        mov     r9, r13
+        call    hl_emit
+        mov     rcx, OP_STA
+        mov     r8, r14                 ; A = source slot
+        mov     r9, [g_hl_desc]
+        add     r9, r12                 ; B = address word
+        call    hl_emit
+        jmp     .done
+.slot:  ; ---- already in a slot: one sta ----
+        mov     rcx, OP_STA
+        mov     r8, r13                 ; A = source slot
+        mov     r9, [g_hl_desc]
+        add     r9, r12                 ; B = address word
+        call    hl_emit
+.done:  pop     r14
         pop     r12
         pop     rbx
         ret
@@ -2053,6 +2848,8 @@ hl_stmt:
         call    hl_symdef
         test    rax, rax
         jz      .badsym
+        mov     rbx, rax
+        call    hl_setft
         jmp     .out
 .vsmem: ; 寄存器用完，退回内存
         call    hl_talloc
@@ -2078,6 +2875,9 @@ hl_stmt:
         call    hl_symdef
         test    rax, rax
         jz      .badsym
+        mov     rbx, rax
+        call    hl_setft
+        mov     rax, rbx
         call    hl_tfree
         jmp     .out
 
@@ -2137,7 +2937,10 @@ hl_stmt:
         cmp     qword [g_hl_err], 0
         jne     .out
         mov     rcx, OP_OUT
-        mov     r8, r12
+        cmp     qword [g_hl_fexpr], 0
+        je      .p2
+        mov     rcx, OP_FOUT
+.p2:    mov     r8, r12
         xor     r9d, r9d
         call    hl_emit
         call    hl_tfree
@@ -2483,6 +3286,9 @@ hl_stmt:
         mov     r9, [rbx+HL_ADDR]
         call    hl_emit
         call    hl_tfree
+        cmp     qword [g_hl_fexpr], 0
+        je      .out
+        mov     qword [rbx+HL_FT], 1
         jmp     .out
 .asgreg: ; 常驻寄存器：直接算进去，零格子（表达式本身就是最终值）
         cmp     byte [rsi], '['
@@ -2493,6 +3299,12 @@ hl_stmt:
         call    hl_ws
         mov     rdi, [rbx+HL_ADDR]
         call    hl_expr
+        ; keep the slot's float tag in step with what was just stored:
+        ; `var a = 0` followed by `a = 1.5` must make later `b / a`
+        ; a float divide, not an integer one.
+        cmp     qword [g_hl_fexpr], 0
+        je      .out
+        mov     qword [rbx+HL_FT], 1
         jmp     .out
 .asgx:  cmp     qword [rbx+HL_KIND], KIND_ARRAY
         je      .asg64
@@ -2597,7 +3409,14 @@ hl_stmt:
         mov     r8, r12
         mov     r9, r13
         call    hl_emit
-        call    hl_tfree
+        ; r13 (the array base temp) is dead from here on, but r12 (the
+        ; address) must stay live until the store. Freeing with hl_tfree
+        ; rewinds the pool to the *last* temp, which hands the next
+        ; hl_talloc r12's number and overwrites the address -- so release
+        ; by rewinding to the depth that still keeps r12.
+        mov     rax, [g_hl_tmp]
+        dec     rax
+        mov     [g_hl_tmp], rax
         call    hl_ws
         cmp     byte [rsi], '='
         jne     .badeq
@@ -2748,7 +3567,7 @@ hl_stmt:
         lea     r8, [kw_emit]
         call    hl_kw
         test    rax, rax
-        jz      .undef
+        jz      .maybev
         call    hl_ws
         call    hl_talloc
         mov     r12, rax
@@ -2759,6 +3578,30 @@ hl_stmt:
         call    hl_tfree
         jmp     .out
 
+.maybev:
+        ; 语句位置裸调向量内核： matmul(c, a, b, N)
+        ; 归约类内核返回值没人要，写成语句才是自然形态；
+        ; 逼用户先接一个占位变量，等于强迫他给每次调用多写一格。
+        mov     rcx, r12
+        mov     rdx, r13
+        mov     [g_hl_tname], rcx
+        mov     [g_hl_tlen], rdx
+        call    hl_ws
+        cmp     byte [rsi], '('
+        jne     .undefined
+        call    hl_talloc
+        mov     rdi, rax
+        push    rax
+        call    hl_try_batch
+        pop     rcx
+        cmp     rax, 1
+        je      .vdone
+        call    hl_tfree
+        jmp     .undefined
+.vdone: call    hl_tfree
+        jmp     .out
+
+.undefined:
 .undef: mov     eax, E_UNDEF
         jmp     .err
 .dup:   mov     eax, E_DUP
@@ -3184,6 +4027,24 @@ kw_patch db 'patch',0
 kw_jump  db 'jump',0
 kw_cellw db 'cell',0
 kw_sys   db 'sys',0
+kw_sumv  db 'sumv',0
+kw_dotv  db 'dotv',0
+kw_addv  db 'addv',0
+kw_am2v  db 'am2v',0
+kw_mulv  db 'mulv',0
+kw_axpyv db 'axpyv',0
+kw_matmul db 'matmul',0
+kw_minv  db 'minv',0
+kw_maxv  db 'maxv',0
+kw_absv  db 'absv',0
+kw_maddv db 'maddv',0
+kw_fsumv db 'fsumv',0
+kw_fdotv db 'fdotv',0
+kw_faddv db 'faddv',0
+kw_fmulv db 'fmulv',0
+kw_fsaxpy db 'fsaxpy',0
+kw_fscalev db 'fscalev',0
+kw_fmaddv db 'fmaddv',0
 
 ;---------------------------------------------------------------------
 ;  编译错误报告：行号 + 源码行 + 插入符 + 原因
@@ -3669,7 +4530,7 @@ v_phase_hl:
         lea     rcx, [s_hl_sp]
         call    v_puts
 .d1:    mov     rcx, [rsi]
-        call    v_u64
+        call    v_i64
         add     rsi, 8
         inc     r14
         jmp     .d
