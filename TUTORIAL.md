@@ -579,7 +579,57 @@ src/vylog.exe bench_vs/sum.vy        # Vylog
 
 ---
 
-## 8. 现在的边界（别踩）
+
+## 8. 通向操作系统：`sys`
+
+语言层有四十五个整数操作码，没有一个能碰文件、网络或时钟。
+`sys` 是唯一的那扇门，而且只有一格宽。
+
+```vylog
+var ok = 0
+var fd = 0
+var c  = 0
+var n  = 0
+var req = u8[4096]
+
+ok = sys(0, 0, 0, 0)        ; WSAStartup(2.2)
+fd = sys(1, 2, 1, 6)        ; socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+ok = sys(2, fd, 8080, 0)    ; bind(fd, 8080)
+ok = sys(3, fd, 64, 0)      ; listen(fd, 64)
+c  = sys(4, fd, 0, 0)       ; accept
+n  = sys(5, c, req, 4096)   ; recv(c, req, 4096)
+ok = sys(6, c, req, n)      ; send(c, req, n)
+ok = sys(7, c, 0, 0)        ; closesocket
+```
+
+八个编号：
+
+| 编号 | 调用 | 参数 |
+|---|---|---|
+| 0 | `WSAStartup` | 忽略 |
+| 1 | `socket` | `(af, type, proto)` |
+| 2 | `bind` | `(fd, port)` |
+| 3 | `listen` | `(fd, backlog)` |
+| 4 | `accept` | `(fd)` |
+| 5 | `recv` | `(fd, 缓冲区基址, 长度)` |
+| 6 | `send` | `(fd, 缓冲区基址, 长度)` |
+| 7 | `closesocket` | `(fd)` |
+
+三条设计上的取舍，都是有意的：
+
+- **编号必须是字面量**。`sys(1+0, ...)` 是编译错误。一格的语义不能在运行期变——
+  否则它就不叫表了。
+- **`bind` 的 `sockaddr_in` 由运行时构造**。程序只传 `(fd, port)`。让每个服务器
+  手摆 16 字节结构体是纯税，没有任何一行是程序特有的。
+- **`sys` 不进 JIT**。它要碰 Win64 调用约定和栈对齐，硬编进内核只会留下难查的错。
+  遇到它整段回退解释器——正确性优先于那点常数。
+
+用它可以写的东西见 `bench_web/`：一个真的 HTTP 服务器，**不链接 CRT**，
+只走 `kernel32` 与 `ws2_32`。
+
+---
+
+## 9. 现在的边界（别踩）
 
 这些都是已知的、有意的取舍：
 
@@ -609,7 +659,7 @@ src/vylog.exe bench_vs/sum.vy        # Vylog
 
 ---
 
-## 9. 一张速查表
+## 10. 一张速查表
 
 ```vylog
 ; 变量与数组
@@ -659,7 +709,7 @@ cell(@label)              ; 取标签的格号
 
 ---
 
-## 10. 命令速查
+## 11. 命令速查
 
 | 开关 | 作用 |
 |---|---|
