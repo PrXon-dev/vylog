@@ -20,3 +20,4 @@ __pycache__/
 bench_np/_*.exe
 bench_np/_*.c
 .jxcode
+bench_vs/result_core_cmp.json
