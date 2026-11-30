@@ -91,7 +91,9 @@ E_SEGFULL   = 21
 E_SEGOPEN   = 22
 E_SEGDEP    = 23
 E_SEGMISMATCH = 24
-E_MAX       = 24
+E_THEN      = 25
+E_GOTO      = 26
+E_MAX       = 26
 
 ;---------------------------------------------------------------------
 ;  词法
@@ -3038,10 +3040,17 @@ hl_stmt:
         inc     rsi
         cmp     r14, [g_hl_nlabel]
         jae     .badlblcol
-        cmp     qword [g_hl_ltgt+r14*8], -1
-        jne     .badlbldup
-        mov     rcx, r14
+        ; 已绑定不算错，只要绑的还是同一个格号：
+        ; `if c then @a else @b` 会在比较格处把 @b 绑到回落格，
+        ; 下一行再写 @b: 是同一个位置，属于正常写法。
         mov     rdx, [g_hl_n]
+        cmp     qword [g_hl_ltgt+r14*8], -1
+        je      .bindlbl
+        cmp     [g_hl_ltgt+r14*8], rdx
+        jne     .badlbldup
+        jmp     .out
+.bindlbl:
+        mov     rcx, r14
         call    hl_bind
         jmp     .out
 .notlbl:
@@ -3088,6 +3097,12 @@ hl_stmt:
         call    hl_kw
         test    rax, rax
         jnz     .jump
+        mov     rcx, r12
+        mov     rdx, r13
+        lea     r8, [kw_goto]
+        call    hl_kw
+        test    rax, rax
+        jnz     .goto
         mov     rcx, r12
         mov     rdx, r13
         lea     r8, [kw_else]
@@ -3346,7 +3361,10 @@ hl_stmt:
         jmp     .p1
 
 ;--------------------------- if ----------------------------
-.if:    call    hl_enter
+.if:    call    hl_ifline
+        test    rax, rax
+        jnz     .out
+        call    hl_enter
         cmp     qword [g_hl_err], 0
         jne     .out
         mov     r14, [g_hl_lsp]
@@ -3599,6 +3617,33 @@ hl_stmt:
         call    hl_emit
         call    hl_tfree
         jmp     .out
+
+;--------------------------- goto @label ---------------------------
+; 一条 jmp，零额外格。目标标签可前向引用（fixup 在最后统一解析）。
+.goto:  call    hl_ws
+        cmp     byte [rsi], '@'
+        jne     .badgoto
+        inc     rsi
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badgoto
+        mov     rcx, rax
+        call    hl_namelabel
+        mov     r14, rax
+        mov     rcx, OP_JMP
+        xor     r8d, r8d
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     rcx, rax
+        add     rcx, C_NEXT
+        xor     edx, edx
+        mov     r8, r14
+        call    hl_fixup
+        jmp     .out
+.badgoto: mov   eax, E_GOTO
+        jmp     .err
 
 ;--------------------------- 赋值 --------------------------
 .asg:   movzx   eax, byte [r12]
@@ -4032,6 +4077,177 @@ hl_stmt:
         pop     rbx
         ret
 
+;=====================================================================
+;  单行 if： if <cond> then @a else @b
+;
+;  这种形式在格子模型里最省：条件本身**就是**那一条比较格，它的
+;  C_TTRUE / C_TFALSE 直接填 @a / @b 的格号，不产生任何中间跳格。
+;  块形式的 if 需要一条额外 jmp（真分支末尾跳过假分支），行形式不需要。
+;
+;  做法：先向前扫出 then 之后的两个标签（可前向引用），再回退到条件
+;  起点交给 hl_cond 正常解析。标签在 hl_cond 之前就已经存在，所以
+;  fixup 记下的是正确的标签号。
+;=====================================================================
+hl_skipwsx:
+        movzx   eax, byte [rsi]
+        cmp     al, ' '
+        je      .s
+        cmp     al, 9
+        je      .s
+        cmp     al, 13
+        je      .s
+        cmp     al, 10
+        je      .s
+        ret
+.s:     inc     rsi
+        jmp     hl_skipwsx
+
+; 找独立的 then（括号深度 0）-> rax=1 且 rsi 越过 then；否则 rax=0
+hl_scan_then:
+        push    rbx
+        mov     rbx, rsi
+        xor     edx, edx
+.l:     movzx   eax, byte [rbx]
+        test    al, al
+        jz      .no
+        cmp     al, '('
+        jne     .n1
+        inc     edx
+        inc     rbx
+        jmp     .l
+.n1:    cmp     al, ')'
+        jne     .n2
+        dec     edx
+        inc     rbx
+        jmp     .l
+.n2:    test    edx, edx
+        jnz     .n3
+        cmp     al, 't'
+        jne     .n3
+        cmp     byte [rbx+1], 'h'
+        jne     .n3
+        cmp     byte [rbx+2], 'e'
+        jne     .n3
+        cmp     byte [rbx+3], 'n'
+        jne     .n3
+        movzx   eax, byte [rbx+4]
+        cmp     al, '_'
+        je      .n3
+        cmp     al, 'a'
+        jb      .b1
+        cmp     al, 'z'
+        jbe     .n3
+.b1:    cmp     al, 'A'
+        jb      .b2
+        cmp     al, 'Z'
+        jbe     .n3
+.b2:    cmp     al, '0'
+        jb      .hit
+        cmp     al, '9'
+        jbe     .n3
+.hit:   lea     rsi, [rbx+4]
+        mov     eax, 1
+        jmp     .o
+.n3:    inc     rbx
+        jmp     .l
+.no:    xor     eax, eax
+.o:     pop     rbx
+        ret
+
+; -> rax = 1 已处理行式 if；0 不是这种形式（rsi 复原）
+hl_ifline:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x20
+        mov     r15, rsi
+        call    hl_scan_then
+        test    rax, rax
+        jz      .notline
+        call    hl_skipwsx
+        cmp     byte [rsi], '@'
+        jne     .thenbad
+        inc     rsi
+        call    hl_ident
+        test    rdx, rdx
+        jz      .thenbad
+        mov     rcx, rax
+        call    hl_namelabel
+        mov     r12, rax
+        call    hl_skipwsx
+        mov     r14, rsi
+        cmp     byte [rsi], 'e'
+        jne     .mkfalse
+        cmp     byte [rsi+1], 'l'
+        jne     .mkfalse
+        cmp     byte [rsi+2], 's'
+        jne     .mkfalse
+        cmp     byte [rsi+3], 'e'
+        jne     .mkfalse
+        movzx   eax, byte [rsi+4]
+        cmp     al, '_'
+        je      .mkfalse
+        cmp     al, 'a'
+        jb      .e1
+        cmp     al, 'z'
+        jbe     .mkfalse
+.e1:    cmp     al, 'A'
+        jb      .e2
+        cmp     al, 'Z'
+        jbe     .mkfalse
+.e2:    cmp     al, '0'
+        jb      .haselse
+        cmp     al, '9'
+        jbe     .mkfalse
+.haselse:
+        add     rsi, 4
+        call    hl_skipwsx
+        cmp     byte [rsi], '@'
+        jne     .thenbad
+        inc     rsi
+        call    hl_ident
+        test    rdx, rdx
+        jz      .thenbad
+        mov     rcx, rax
+        call    hl_namelabel
+        mov     r13, rax
+        mov     r14, rsi
+        jmp     .emit
+.mkfalse:
+        call    hl_newlabel
+        mov     r13, rax
+.emit:
+        mov     [rsp+0x08], r14
+        mov     rsi, r15
+        mov     [g_hl_lbt], r12
+        mov     [g_hl_lbf], r13
+        call    hl_cond
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     rcx, r13
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        mov     rsi, [rsp+0x08]
+        mov     eax, 1
+        jmp     .out
+.thenbad:
+        mov     eax, E_THEN
+        call    hl_err
+        xor     eax, eax
+        jmp     .out
+.notline:
+        mov     rsi, r15
+        xor     eax, eax
+.out:   add     rsp, 0x20
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
 ; 语句收尾：cell() 的占位 LDI 现在才知道自己的值
 hl_resolve_cell:
         push    rax
@@ -4423,6 +4639,12 @@ v_is_hl:
         call    hl_kw
         test    rax, rax
         jnz     .yes
+        mov     rcx, r12
+        mov     rdx, rbx
+        lea     r8, [kw_goto]
+        call    hl_kw
+        test    rax, rax
+        jnz     .yes
 .no:    xor     eax, eax
         jmp     .o
 .yes:   mov     eax, 1
@@ -4444,6 +4666,8 @@ kw_print db 'print',0
 kw_emit  db 'emit',0
 kw_patch db 'patch',0
 kw_jump  db 'jump',0
+kw_then  db 'then',0
+kw_goto  db 'goto',0
 kw_cellw db 'cell',0
 kw_sys   db 'sys',0
 kw_sumv  db 'sumv',0

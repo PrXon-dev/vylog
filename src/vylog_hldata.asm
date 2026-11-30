@@ -225,6 +225,7 @@ hl_msgs:
         dq e_undef, e_notarr, e_notsca, e_jump, e_op
         dq e_depth, e_dup, e_lbldup, e_lblcol, e_sysno
         dq e_segname, e_segfull, e_segopen, e_segdep, e_segmism
+        dq e_then, e_goto
 
 e_none   db 'no error',0
 e_cells  db 'too many cells',0
@@ -250,6 +251,8 @@ e_segname  db 'segment needs a name: <name ...>',0
 e_segfull  db 'too many segments (max 32)',0
 e_segopen  db 'malformed segment header: expect <name> or <name requires a, b>',0
 e_segdep   db 'bad segment dependency list',0
+e_then   db "'then' expected after the condition",0
+e_goto   db "'goto' needs a label: goto @name",0
 e_segmism  db 'segment close name does not match the open name',0
 
 s_hl_head   db 13,10,'compile error:',13,10,0
