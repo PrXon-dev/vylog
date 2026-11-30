@@ -615,6 +615,11 @@ ok = sys(7, c, 0, 0)        ; closesocket
 | 5 | `recv` | `(fd, 缓冲区基址, 长度)` |
 | 6 | `send` | `(fd, 缓冲区基址, 长度)` |
 | 7 | `closesocket` | `(fd)` |
+| 8 | `fopen` | `(path, len, mode)`，mode 0 读 / 非 0 写；返回句柄，失败 -1 |
+| 9 | `fread` | `(fh, buf, len)`；返回读到的字节数，EOF 是 0 |
+| 10 | `fwrite` | `(fh, buf, len)`；返回写出的字节数 |
+| 11 | `fclose` | `(fh)` |
+| 12 | `fsize` | `(fh)`，返回文件字节数 |
 
 三条设计上的取舍，都是有意的：
 
@@ -627,6 +632,48 @@ ok = sys(7, c, 0, 0)        ; closesocket
 
 用它可以写的东西见 `bench_web/`：一个真的 HTTP 服务器，**不链接 CRT**，
 只走 `kernel32` 与 `ws2_32`。
+
+### 8.1 文件：读写大文件
+
+文件名只能以字节数组的形式给出（语言里没有字符串字面量），数据缓冲也是。
+两者都是 scratch 里的 `u8[]`，**直接交给 OS，中间没有拷贝**。
+
+```vylog
+var path = u8[64]
+var buf  = u8[65536]
+var fh = 0
+var n  = 0
+var i  = 0
+var tot = 0
+
+; 拼文件名："data.bin"
+path[i]=100 i=i+1  path[i]=97 i=i+1  path[i]=116 i=i+1  path[i]=97 i=i+1
+path[i]=46  i=i+1  path[i]=98 i=i+1  path[i]=105 i=i+1  path[i]=110 i=i+1
+path[i]=0   i=i+1
+
+fh = sys(8, path, i, 0)      ; 打开读
+n  = 1
+while n > 0 {
+    n = sys(9, fh, buf, 65536)   ; 读一块，EOF 返回 0
+    tot = tot + n
+}
+i = sys(11, fh)              ; 关闭
+print tot
+```
+
+写文件把 `sys(8, path, len, 1)` 和 `sys(10, ...)` 换上去即可。
+
+三条要记住的：
+
+- **顺序读写，没有 seek**。格子模型本身是顺序扫描器，所有真实场景
+  （读进来、过滤、写回去）都是往前走。有了 seek 程序就能四处乱跳，
+  那正是这门语言要避开的形状。要跳到别处，就重新 `fopen` 一次。
+- **`fsize` 只回低 32 位**。超过 4 GB 的文件，这个数不完整。
+- **`sys` 不进 JIT**。它要碰 Win64 调用约定，遇到它整段回退解释器。
+  但 I/O 本来就在循环外面，不影响热路径。
+
+实测：8 MB 文件按 64 KB 分块读完再逐字节校验，8388608 字节全对，
+没有一个字节错位。
 
 ---
 
