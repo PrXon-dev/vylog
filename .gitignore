@@ -17,3 +17,6 @@ __pycache__/
 
 # AOT 产物临时目录
 .aot/
+bench_np/_*.exe
+bench_np/_*.c
+.jxcode

@@ -1834,9 +1834,12 @@ v_jit_compile:
         ; sys talks to the OS: not inlinable, hand it to the interpreter
         cmp     rax, OP_SYS
         je      .why2
-        ; batch calls a hand-written AVX2 kernel: not inlinable either
+        ; batch 调手写 AVX2 内核，不能内联——但这一格本身可以编。
+        ; 以前这里直接 .why2，于是只要程序里有一个 batch 格，**整个程序**
+        ; 都退回解释器。sumv 就是这样丢了 6 倍：8 个格子的循环控制每轮
+        ; 82 周期，而内核本体只要 13 周期。
         cmp     rax, OP_BATCH
-        je      .why2
+        je      .c_batch
         ; emit / patch 不进内核：它们会重写表本身，而区间内的跳转在编译期
         ; 已经解析成 rel32，改一个字段就可能让整段机器码失效。这类程序
         ; （diff2 那种自演化内核）继续走解释器，收益留给普通热循环。
@@ -3692,6 +3695,140 @@ v_jit_compile:
         call    je_jmp
         inc     r13
         jmp     .cell
+
+;----------------- batch
+;
+;  A     = 收结果的槽
+;  B     = 内核号（编译期常量）
+;  TTRUE = 描述符在 scratch 里的字下标（编译期常量）
+;
+;  这一格有三处不能照抄普通格子：
+;
+;  1) batch_tab 在 .data，而代码页是另一次 VirtualAlloc。实测两者相距
+\;     超过 2GB，lea rcx,[rip+disp] 只能给 ±2GB，位移会被截断成负数，
+;     调用直接飞出去。所以表地址必须走 mov rcx, imm64（48 B9）。
+;
+;  2) 内核契约允许破坏 r9 r10 r11，而 r10/r11 正是程序变量的常驻槽
+;     （g_jit_pool = rbx rbp r8 r10 r11 r13 r15）。不保存就把循环变量
+;     写烂。r12 是环形掩码、r14 是 scratch 基址、rdi/rsi 是槽数组与
+;     输出游标，都在内核保留集里，不用管。
+;
+;  3) Win64 要求 call 前 rsp ≡ 0 (mod 16)。生成代码入口处 rsp ≡ 8
+;     （call 压了返回地址），所以 push 个数必须是奇数，或补一条
+;     sub rsp,8。这里用 5 个 push：r8 r10 r11 r9 + 一个填充。
+;
+;  这一格本身仍算 1 步：内核内部循环不记账，与解释器口径一致。
+;---------------------------------------------------------------------
+.c_batch:
+        mov     rdx, [r14+C_TTRUE]
+        shl     rdx, 3
+        mov     r8d, 0x48               ; mov rdx, imm64（描述符字节偏移）
+        call    je_b
+        mov     r8d, 0xBA
+        call    je_b
+        mov     r8, rdx
+        call    je_q
+        mov     r8d, 0x4C               ; add rdx, r14 -> 描述符指针
+        call    je_b
+        mov     r8d, 0x01
+        call    je_b
+        mov     r8d, 0xF2
+        call    je_b
+
+        ; ---- 借出内核要用的寄存器 ----
+        mov     r8d, 0x41               ; push r8
+        call    je_b
+        mov     r8d, 0x50
+        call    je_b
+        mov     r8d, 0x41               ; push r10
+        call    je_b
+        mov     r8d, 0x52
+        call    je_b
+        mov     r8d, 0x41               ; push r11
+        call    je_b
+        mov     r8d, 0x53
+        call    je_b
+        mov     r8d, 0x49               ; mov r11, rdx（描述符挪到 r11）
+        call    je_b                      ; 49 89 D3；写成 4D 会变成 mov r11,r10
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xD3
+        call    je_b
+        mov     r8d, 0x4D               ; mov r8, r14（内核约定：r8 = scratch 基址）
+        call    je_b
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xF0
+        call    je_b
+        mov     r8d, 0x48               ; mov rcx, imm64 batch_tab（绝对地址）
+        call    je_b
+        mov     r8d, 0xB9
+        call    je_b
+        mov     r8, batch_tab
+        call    je_q
+        mov     r8d, 0x4C               ; mov rdx, r11（描述符回到 rdx）
+        call    je_b                      ; 4C 89 DA；写成 48 会变成 mov rdx,rbx
+        mov     r8d, 0x89
+        call    je_b
+        mov     r8d, 0xDA
+        call    je_b
+        call    jx_flush                ; lea r9,[r9+pend]
+        mov     r8d, 0x41               ; push r9（步数累加器）
+        call    je_b
+        mov     r8d, 0x51
+        call    je_b
+        mov     r8d, 0x48               ; sub rsp, 8（对齐到 16）
+        call    je_b
+        mov     r8d, 0x83
+        call    je_b
+        mov     r8d, 0xEC
+        call    je_b
+        mov     r8d, 8
+        call    je_b
+
+        ; mov eax, B：B8+rd 不带 REX.W 时是 imm32 并零扩展到 rax。
+        ; 用 48 B8（mov rax, imm64）就必须跟 8 字节立即数，只发 4 字节
+        ; 会把后面的指令整段吃掉。
+        mov     r8d, 0xB8
+        call    je_b
+        mov     r11, [r14+C_B]
+        mov     r8d, r11d
+        call    je_d
+        mov     r8d, 0xFF               ; call qword [rcx+rax*8]
+        call    je_b
+        mov     r8d, 0x14
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+
+        mov     r8d, 0x48               ; add rsp, 8
+        call    je_b
+        mov     r8d, 0x83
+        call    je_b
+        mov     r8d, 0xC4
+        call    je_b
+        mov     r8d, 8
+        call    je_b
+        mov     r8d, 0x41               ; pop r9
+        call    je_b
+        mov     r8d, 0x59
+        call    je_b
+        mov     r8d, 0x41               ; pop r11
+        call    je_b
+        mov     r8d, 0x5B
+        call    je_b
+        mov     r8d, 0x41               ; pop r10
+        call    je_b
+        mov     r8d, 0x5A
+        call    je_b
+        mov     r8d, 0x41               ; pop r8
+        call    je_b
+        mov     r8d, 0x58
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot                ; mov [rdi+A*8], rax
+        jmp     .plain
 
 ;----------------- halt
 .c_halt:

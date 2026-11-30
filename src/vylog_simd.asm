@@ -21,8 +21,16 @@
 ;         r8  = scratch base (TC_MEM), so bases can be word indices
 ;    out: rax = scalar result (0 for the ones that only write c)
 ;    may clobber rax rcx rdx r9 r10 r11 and all ymm
-;    must preserve rbx rbp rsi rdi r12 r13 r14 r15
+;    must preserve rbx rbp rsi rdi r8 r12 r13 r14 r15
 ;    must end with vzeroupper
+;
+;  Why r8 is in the preserved set: the JIT pins the hottest slots on r8,
+;  r10 and r11 (see g_jit_pool in vylog_jit.asm). A kernel that treats r8
+;  as scratch silently corrupts a program variable the moment the same
+;  grid runs through the native kernel instead of the interpreter. The
+;  interpreter path pushes r10/r11 around the call, but r8 needs no push
+;  at all if the kernels themselves leave it alone -- which is cheaper
+;  for both callers.
 ;
 ;  Descriptor layout (all qwords, word indices not addresses):
 ;    +0  D_A     first input array base
