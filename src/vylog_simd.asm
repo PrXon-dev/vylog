@@ -126,26 +126,38 @@ k_sum64:
         vpxor   ymm1, ymm1, ymm1
         vpxor   ymm2, ymm2, ymm2
         vpxor   ymm3, ymm3, ymm3
+        vpxor   ymm4, ymm4, ymm4
+        vpxor   ymm5, ymm5, ymm5
+        vpxor   ymm6, ymm6, ymm6
+        vpxor   ymm7, ymm7, ymm7
         mov     r11, r10
-        shr     r11, 4
+        shr     r11, 5
         jz      .tail
 .loop:  vpaddq  ymm0, ymm0, [rcx]
         vpaddq  ymm1, ymm1, [rcx+32]
         vpaddq  ymm2, ymm2, [rcx+64]
         vpaddq  ymm3, ymm3, [rcx+96]
-        add     rcx, 128
+        vpaddq  ymm4, ymm4, [rcx+128]
+        vpaddq  ymm5, ymm5, [rcx+160]
+        vpaddq  ymm6, ymm6, [rcx+192]
+        vpaddq  ymm7, ymm7, [rcx+224]
+        add     rcx, 256
         dec     r11
         jnz     .loop
 .tail:  vpaddq  ymm0, ymm0, ymm1
         vpaddq  ymm2, ymm2, ymm3
+        vpaddq  ymm4, ymm4, ymm5
+        vpaddq  ymm6, ymm6, ymm7
         vpaddq  ymm0, ymm0, ymm2
+        vpaddq  ymm4, ymm4, ymm6
+        vpaddq  ymm0, ymm0, ymm4
         vextracti128 xmm1, ymm0, 1
         vpaddq  xmm0, xmm0, xmm1
         vpshufd xmm1, xmm0, 01001110b
         vpaddq  xmm0, xmm0, xmm1
         vmovq   rax, xmm0
         mov     r11, r10
-        and     r11, 15
+        and     r11, 31
         jz      .done
 .rem:   add     rax, [rcx]
         add     rcx, 8
@@ -155,13 +167,19 @@ k_sum64:
         ret
 
 ;---------------------------------------------------------------------
+;  ;---------------------------------------------------------------------
+;  ;---------------------------------------------------------------------
+;  ;---------------------------------------------------------------------
 ;  k_dot64: rax = sum(a[i]*b[i])
 ;
-;  AVX2 has no 64x64->64 multiply (that is AVX-512's vpmullq), so the
-;  product is assembled from three 32x32->64 partials:
+;  AVX2 没有 64x64->64 的乘法（那是 AVX-512 的 vpmullq），所以积由三个
+;  32x32->64 的部分积拼出来：
 ;      a*b = alo*blo + ((alo*bhi + ahi*blo) << 32)
-;  vpmuludq already reads only the low 32 bits of each lane, which is
-;  exactly the lo/hi split we need.
+;  vpmuludq 只读每个 lane 的低 32 位，正好是要的 lo/hi 拆法。
+;
+;  每轮 32 个元素：8 个独立累加器。理由和 k_sum64 一样——
+;  vpaddq 延迟 1、吞吐 2/周期，但要打满吞吐得让在途加法数达到
+;  延迟×吞吐；4 路时部分积那条链会卡住，实测就是输给 numba 的那 1.4x。
 ;---------------------------------------------------------------------
 k_dot64:
         mov     rcx, [rdx+D_A]
@@ -173,51 +191,137 @@ k_dot64:
         vpxor   ymm1, ymm1, ymm1
         vpxor   ymm2, ymm2, ymm2
         vpxor   ymm3, ymm3, ymm3
+        vpxor   ymm4, ymm4, ymm4
+        vpxor   ymm5, ymm5, ymm5
+        vpxor   ymm6, ymm6, ymm6
+        vpxor   ymm7, ymm7, ymm7
         mov     r11, r10
-        shr     r11, 3
+        shr     r11, 5
         jz      .tail
-.loop:  ; ---- first 4 ----
-        vmovdqu ymm4, [rcx]
-        vmovdqu ymm5, [r9]
-        vmovdqa ymm6, ymm4
-        vpsrlq  ymm6, ymm6, 32
-        vmovdqa ymm7, ymm5
-        vpsrlq  ymm7, ymm7, 32
-        vpmuludq ymm8, ymm4, ymm5
-        vpmuludq ymm9, ymm6, ymm5
-        vpmuludq ymm10, ymm4, ymm7
-        vpaddq  ymm9, ymm9, ymm10
-        vpsllq  ymm9, ymm9, 32
-        vpaddq  ymm8, ymm8, ymm9
-        vpaddq  ymm0, ymm0, ymm8
-        ; ---- second 4 ----
-        vmovdqu ymm4, [rcx+32]
-        vmovdqu ymm5, [r9+32]
-        vmovdqa ymm6, ymm4
-        vpsrlq  ymm6, ymm6, 32
-        vmovdqa ymm7, ymm5
-        vpsrlq  ymm7, ymm7, 32
-        vpmuludq ymm8, ymm4, ymm5
-        vpmuludq ymm9, ymm6, ymm5
-        vpmuludq ymm10, ymm4, ymm7
-        vpaddq  ymm9, ymm9, ymm10
-        vpsllq  ymm9, ymm9, 32
-        vpaddq  ymm8, ymm8, ymm9
-        vpaddq  ymm1, ymm1, ymm8
-        add     rcx, 64
-        add     r9, 64
+.loop:
+        vmovdqu ymm8, [rcx+0]
+        vmovdqu ymm9, [r9+0]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm0, ymm0, ymm12
+        vmovdqu ymm8, [rcx+32]
+        vmovdqu ymm9, [r9+32]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm1, ymm1, ymm12
+        vmovdqu ymm8, [rcx+64]
+        vmovdqu ymm9, [r9+64]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm2, ymm2, ymm12
+        vmovdqu ymm8, [rcx+96]
+        vmovdqu ymm9, [r9+96]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm3, ymm3, ymm12
+        vmovdqu ymm8, [rcx+128]
+        vmovdqu ymm9, [r9+128]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm4, ymm4, ymm12
+        vmovdqu ymm8, [rcx+160]
+        vmovdqu ymm9, [r9+160]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm5, ymm5, ymm12
+        vmovdqu ymm8, [rcx+192]
+        vmovdqu ymm9, [r9+192]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm6, ymm6, ymm12
+        vmovdqu ymm8, [rcx+224]
+        vmovdqu ymm9, [r9+224]
+        vmovdqa ymm10, ymm8
+        vpsrlq  ymm10, ymm10, 32
+        vmovdqa ymm11, ymm9
+        vpsrlq  ymm11, ymm11, 32
+        vpmuludq ymm12, ymm8, ymm9
+        vpmuludq ymm13, ymm10, ymm9
+        vpmuludq ymm14, ymm8, ymm11
+        vpaddq  ymm13, ymm13, ymm14
+        vpsllq  ymm13, ymm13, 32
+        vpaddq  ymm12, ymm12, ymm13
+        vpaddq  ymm7, ymm7, ymm12
+        add     rcx, 256
+        add     r9, 256
         dec     r11
         jnz     .loop
         vpaddq  ymm0, ymm0, ymm1
-.tail:  ; ---- vertical ----
+        vpaddq  ymm2, ymm2, ymm3
+        vpaddq  ymm4, ymm4, ymm5
+        vpaddq  ymm6, ymm6, ymm7
+        vpaddq  ymm0, ymm0, ymm2
+        vpaddq  ymm4, ymm4, ymm6
+        vpaddq  ymm0, ymm0, ymm4
+.tail:
         vextracti128 xmm1, ymm0, 1
         vpaddq  xmm0, xmm0, xmm1
         vpshufd xmm1, xmm0, 01001110b
         vpaddq  xmm0, xmm0, xmm1
         vmovq   rax, xmm0
-        ; ---- scalar tail ----
         mov     r11, r10
-        and     r11, 7
+        and     r11, 31
         jz      .done
 .rem:   mov     rdx, [rcx]
         imul    rdx, [r9]
@@ -228,6 +332,7 @@ k_dot64:
         jnz     .rem
 .done:  vzeroupper
         ret
+
 
 ;---------------------------------------------------------------------
 ;  k_addv: c = a + b

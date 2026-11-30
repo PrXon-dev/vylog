@@ -950,12 +950,16 @@ v_cmdline:
         je      .hotoff
         cmp     al, 'd'                ; -dumpcode：把生成的原生码写 .jxcode
         je      .dumpcode
+        cmp     al, 'u'                ; -unroll：循环展开 x2（实验性，默认关）
+        je      .unrollarg
         cmp     al, 'b'                ; -bench=N：内核在进程内重复跑 N 次
         je      .bencharg
         cmp     al, 'o'                ; -ofs=N：JIT 代码基址固定偏移（布局 A/B）
         je      .padarg
         cmp     al, 'e'                ; -seg：打印段表
         je      .segreport
+.unrollarg: mov qword [g_unroll_on], 1
+        jmp     .skiparg
 .noinl: mov    qword [g_inl_op1], -1
         mov     qword [g_inl_op2], -1
         jmp     .skiparg

@@ -1354,17 +1354,16 @@ hl_atom:
         cmp     byte [rsi], ']'
         jne     .badbrack
         inc     rsi
-        mov     rcx, OP_LDI
-        mov     r8, r13
-        mov     r9, [rbx+HL_ADDR]
-        call    hl_emit
-        mov     rcx, OP_ADD
+        ; 下标是复杂表达式时原本发三格：ldi base / add / ldw。但「基址 +
+        ; 下标」本来就是一条 lea 能做完的事，ldax 正是为此设的操作码，
+        ; 改发一格 ldax（base<<32 | idx）。下标算在 r12 里，临时槽 r13
+        ; 只是占位，不再需要。
+        mov     rcx, OP_LDAX
         mov     r8, r12
-        mov     r9, r13
-        call    hl_emit
-        mov     rcx, OP_LDW
-        mov     r8, r12
-        mov     r9, r12
+        mov     rax, [rbx+HL_ADDR]
+        shl     rax, 32
+        or      rax, r12
+        mov     r9, rax
         call    hl_emit
         call    hl_tfree
         jmp     .out
@@ -4597,6 +4596,11 @@ v_phase_hl:
         call    v_kv
         ; 分段的话，先把段表打出来：名称、格区间、依赖。
         ; 这就是分段的全部产物，运行时不消耗任何东西。
+        ; 展开是纯编译期变换，必须在 JIT 之前：JIT 只把格子直接译成原生码。
+        cmp     qword [g_unroll_on], 0
+        je      .hnurl
+        call    v_unroll
+.hnurl:
         cmp     qword [g_segreport], 0
         je      .noseg
         call    v_seg_report
@@ -4727,6 +4731,8 @@ v_phase_hl:
         je      .noprof
         call    v_prof_install
 .noprof:
+        ; 展开是纯编译期变换，必须在 JIT 之前：JIT 只负责把格子直接译成原生码。
+
         ; ---- 先试特化：有回边且全部操作数落在 slot0..9 才编译 ----
         cmp     qword [g_nocomp], 0
         jne     .jitno                  ; -nocomp: 不做一次性特化，直接解释

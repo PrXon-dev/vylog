@@ -262,6 +262,7 @@ s_h_hl      db 13,10,'[1] compile  (source -> grid)  [high-level syntax]',13,10,
 s_k_hlsrc   db '  source bytes',0
 s_k_hln     db '  cells',0
 s_k_hllab   db '  labels',0
+s_unl_nl    db ' UNROLL',13,10,0
 s_k_hldump  db '  cell dump (cell | op | A | B | next | true | false)',13,10,0
 s_t_hljump  db '  all jump targets inside grid',0
 s_t_hllab   db '  no numeric jump (labels only)',0
