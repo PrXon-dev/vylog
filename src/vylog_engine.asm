@@ -91,8 +91,11 @@ h_mod:
         jz      .zero
         mov     r8, [rbx+rax*8]          ; 被除数
         mov     rax, r8
-        cqo
-        idiv    rcx
+        ; 无符号：文档第 599 行写的是「/ 和 % 是无符号的」，
+        ; JIT 也走无符号，只有解释器这里用 cqo/idiv 是
+        ; 有符号语义——同一个程序走两条路结果不同。
+        xor     edx, edx
+        div     rcx
         mov     r9, [rdi+C_A]            ; idiv 破坏 rdx，先把余数挪走
         mov     [rbx+r9*8], rdx
 .zero:  lea     rax, [r15+1]
@@ -106,8 +109,8 @@ h_modi:
         jz      .zero
         mov     r8, [rbx+rax*8]
         mov     rax, r8
-        cqo
-        idiv    rcx
+        xor     edx, edx
+        div     rcx
         mov     r9, [rdi+C_A]
         mov     [rbx+r9*8], rdx
 .zero:  lea     rax, [r15+1]
@@ -145,7 +148,7 @@ h_maddi:
         lea     rax, [r15+1]
         inc     r14
         jmp     v_dispatch
-; 有符号整除：A = A / B；除数为 0 时结果为 0（不触发 #DE）
+; 无符号整除：A = A / B；除数为 0 时结果为 0（不触发 #DE）
 h_div:
         mov     rax, [rdi+C_A]
         mov     rdx, [rdi+C_B]
@@ -154,8 +157,8 @@ h_div:
         jz      .zero
         mov     r8, [rbx+rax*8]          ; 被除数
         mov     rax, r8
-        cqo
-        idiv    rcx
+        xor     edx, edx                ; 无符号，与 JIT 一致
+        div     rcx
         mov     rdx, [rdi+C_A]           ; idiv 破坏 rdx，重取目标槽号
         mov     [rbx+rdx*8], rax
         lea     rax, [r15+1]
