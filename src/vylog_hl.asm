@@ -1818,6 +1818,19 @@ hl_stmt:
         call    hl_ws
         cmp     byte [rsi], '['
         je      .varr
+        ; ---- 64 位定长零数组： var a = w[n] ----
+        ; [n] 是「一个元素 n」的字面量，不是 n 个零。文档一直把
+        ; [n] 写成 n 元素零数组，实现里从来没有这个形式——补上 w[n]。
+        ; scratch 由 VirtualAlloc 提交，天然全 0，不用显式清零。
+        cmp     byte [rsi], 'w'
+        jne     .tryu8w
+        cmp     byte [rsi+1], '['
+        jne     .tryu8w
+        add     rsi, 2
+        mov     r13d, KIND_ARRAY
+        xor     r15d, r15d              ; 64 位字：元素数就是 word 数
+        jmp     .allocw
+.tryu8w:
         ; ---- 字节数组 / 位图： var a = u8[n] 或 var a = bit[n] ----
         ; 不引入 [u8; N] 这种新语法，避免和老数组字面量冲突。
         ; 元素区不需要显式清零：scratch 由 VirtualAlloc 提交，天然全 0。
@@ -1843,6 +1856,18 @@ hl_stmt:
         add     rsi, 4
         mov     r13d, KIND_BIT
         mov     r15d, 63                ; 每 word 装 64 位
+.allocw:
+        call    hl_ws
+        call    hl_num
+        mov     r14, rax                ; 元素个数
+        test    r14, r14
+        jz      .badexpr
+        call    hl_ws
+        cmp     byte [rsi], ']'
+        jne     .badbrack
+        inc     rsi
+        mov     r15, r14                ; 64 位：1 元素 = 1 word
+        jmp     .allocdone
 .allocsmall:
         call    hl_ws
         call    hl_num
@@ -1863,6 +1888,7 @@ hl_stmt:
         mov     cl, 6
 .sh8:   shr     rax, cl
         mov     r15, rax
+.allocdone:
         mov     rax, [g_hl_word]
         mov     rcx, rax
         add     rcx, r15
