@@ -851,8 +851,13 @@ v_cmdline:
         je      .nobounds              ; -nob <file>
         jmp     .nocomp
 .nx3:
-        cmp     al, 'c'                ; -nocount: disable JIT step accounting (A/B)
-        je      .nocnt
+        ; -nocount 与 -nocomp 都以 "-noc" 开头，第 6 个字符才是区分点
+        ; （'u' = -nocount，'m' = -nocomp）；只看第 4 个字符会让 -nocomp 永远失效。
+        cmp     al, 'c'
+        jne     .nocomp
+        mov     al, byte [rsi+5]
+        cmp     al, 'u'
+        je      .nocnt                 ; -nocount
         jmp     .nocomp                ; -nocomp: fast-compile only
 .l1:
         cmp     al, 'l'                ; -lowmem：输入/输出/历史按需提交

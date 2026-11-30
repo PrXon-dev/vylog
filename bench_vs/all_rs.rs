@@ -94,11 +94,14 @@ fn bench(name: &str, f: fn(u64) -> u64, n: u64, rep: u32) {
 }
 
 fn main() {
-    // 从命令行派生一个 0：运行期未知，阻止 LLVM 把 b_sum 折成闭式解。
-    // 否则 sum 会被算成常数，报出 5ns 这种没有意义的数字。
-    let opaque: u64 = std::env::args().count() as u64 - 1;
-    bench("sum", b_sum, 3_000_000 + opaque, 20);
-    bench("biz", b_biz, 2_000_000 + opaque, 20);
-    bench("core", b_core, 200_000 + opaque, 100);
-    bench("arr", b_arr, 1_000_000 + opaque, 100);
+    // n 从命令行读，运行期未知，LLVM 无法把 b_sum 折成闭式解；
+    // 同时轮次与 .vy 逐字一致（早期版本把 +1 并进 n，导致结果值全部错位）。
+    let n: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3_000_000);
+    bench("sum", b_sum, n, 20);
+    bench("biz", b_biz, n + 2_000_000 - 3_000_000, 20);
+    bench("core", b_core, n + 200_000 - 3_000_000, 100);
+    bench("arr", b_arr, n + 1_000_000 - 3_000_000, 100);
 }

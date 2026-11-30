@@ -496,41 +496,33 @@ h_bt:
 
 ; bts A, (base<<32|idx) : bit = A&1
 h_bts:
+        ; r10/r11 是分派点的常驻寄存器（本核格数 / op_table），
+        ; 这里一个都不能碰。可用的临时只有 rax/rcx/rdx/r8/r9/rsi。
         mov     rax, [rdi+C_A]
-        mov     r8, [rbx+rax*8]         ; 源值先取出
+        mov     r9, [rbx+rax*8]         ; 源值
         mov     rdx, [rdi+C_B]
         mov     rcx, rdx
         shr     rcx, 32
-        shl     rcx, 3
+        shl     rcx, 3                  ; base*8
         and     edx, 0FFFFh
-        mov     r11, [rbx+rdx*8]        ; 下标
-        mov     rdx, r11
+        mov     rsi, [rbx+rdx*8]        ; 下标
+        mov     rdx, rsi
         shr     rdx, 3
         add     rcx, rdx
-        and     rcx, [rbp+TC_BMEMM]
-        and     r11d, 7
-        mov     r10, 1
-        mov     edx, r11d
-        mov     ecx, edx
-        shl     r10, cl                 ; mask = 1 << bit
-        mov     rdx, [rdi+C_B]          ; 地址重算（rcx 被移位用掉）
-        mov     rcx, rdx
-        shr     rcx, 32
-        shl     rcx, 3
-        and     edx, 0FFFFh
-        mov     r11, [rbx+rdx*8]
-        mov     rdx, r11
-        shr     rdx, 3
-        add     rcx, rdx
-        and     rcx, [rbp+TC_BMEMM]
-        mov     r9, [rbp+TC_MEM]
-        test    r8b, 1
+        and     rcx, [rbp+TC_BMEMM]     ; 字节地址
+        and     esi, 7                  ; 位号
+        mov     r8, 1
+        mov     rax, rcx                ; 地址挪开：shl 只认 cl
+        mov     ecx, esi
+        shl     r8, cl                  ; mask = 1 << 位号
+        mov     rsi, [rbp+TC_MEM]
+        test    r9b, 1
         jz      .bts_clr
-        or      [r9+rcx], r10b
+        or      [rsi+rax], r8b
         jmp     .bts_done
 .bts_clr:
-        not     r10b
-        and     [r9+rcx], r10b
+        not     r8b
+        and     [rsi+rax], r8b
 .bts_done:
         lea     rax, [r15+1]
         inc     r14
@@ -543,29 +535,19 @@ h_btr:
         shr     rcx, 32
         shl     rcx, 3
         and     edx, 0FFFFh
-        mov     r11, [rbx+rdx*8]
-        mov     rdx, r11
+        mov     rsi, [rbx+rdx*8]
+        mov     rdx, rsi
         shr     rdx, 3
         add     rcx, rdx
         and     rcx, [rbp+TC_BMEMM]
-        and     r11d, 7
-        mov     r10, 1
-        mov     eax, r11d
-        mov     ecx, eax
-        shl     r10, cl
-        not     r10b
-        mov     rdx, [rdi+C_B]          ; 地址重算
-        mov     rcx, rdx
-        shr     rcx, 32
-        shl     rcx, 3
-        and     edx, 0FFFFh
-        mov     r11, [rbx+rdx*8]
-        mov     rdx, r11
-        shr     rdx, 3
-        add     rcx, rdx
-        and     rcx, [rbp+TC_BMEMM]
-        mov     r9, [rbp+TC_MEM]
-        and     [r9+rcx], r10b
+        and     esi, 7
+        mov     r8, 1
+        mov     rax, rcx
+        mov     ecx, esi
+        shl     r8, cl
+        not     r8b
+        mov     rsi, [rbp+TC_MEM]
+        and     [rsi+rax], r8b
         lea     rax, [r15+1]
         inc     r14
         jmp     v_dispatch
@@ -594,34 +576,27 @@ h_bti:
 ; btsi A, base, imm
 h_btsi:
         mov     rax, [rdi+C_A]
-        mov     r8, [rbx+rax*8]         ; 源值
+        mov     r9, [rbx+rax*8]         ; 源值
         mov     rcx, [rdi+C_B]
         shl     rcx, 3
-        mov     r11, [rdi+C_TTRUE]
-        mov     rdx, r11
+        mov     rsi, [rdi+C_TTRUE]
+        mov     rdx, rsi
         shr     rdx, 3
         add     rcx, rdx
         and     rcx, [rbp+TC_BMEMM]
-        and     r11d, 7
-        mov     r10, 1
-        mov     eax, r11d
-        mov     ecx, eax
-        shl     r10, cl
-        mov     rcx, [rdi+C_B]          ; 地址重算
-        shl     rcx, 3
-        mov     r11, [rdi+C_TTRUE]
-        mov     rdx, r11
-        shr     rdx, 3
-        add     rcx, rdx
-        and     rcx, [rbp+TC_BMEMM]
-        mov     r9, [rbp+TC_MEM]
-        test    r8b, 1
+        and     esi, 7
+        mov     r8, 1
+        mov     rax, rcx
+        mov     ecx, esi
+        shl     r8, cl
+        mov     rsi, [rbp+TC_MEM]
+        test    r9b, 1
         jz      .btsi_clr
-        or      [r9+rcx], r10b
+        or      [rsi+rax], r8b
         jmp     .btsi_done
 .btsi_clr:
-        not     r10b
-        and     [r9+rcx], r10b
+        not     r8b
+        and     [rsi+rax], r8b
 .btsi_done:
         lea     rax, [r15+1]
         inc     r14
@@ -631,26 +606,19 @@ h_btsi:
 h_btri:
         mov     rcx, [rdi+C_B]
         shl     rcx, 3
-        mov     r11, [rdi+C_TTRUE]
-        mov     rdx, r11
+        mov     rsi, [rdi+C_TTRUE]
+        mov     rdx, rsi
         shr     rdx, 3
         add     rcx, rdx
         and     rcx, [rbp+TC_BMEMM]
-        and     r11d, 7
-        mov     r10, 1
-        mov     eax, r11d
-        mov     ecx, eax
-        shl     r10, cl
-        not     r10b
-        mov     rcx, [rdi+C_B]          ; 地址重算
-        shl     rcx, 3
-        mov     r11, [rdi+C_TTRUE]
-        mov     rdx, r11
-        shr     rdx, 3
-        add     rcx, rdx
-        and     rcx, [rbp+TC_BMEMM]
-        mov     r9, [rbp+TC_MEM]
-        and     [r9+rcx], r10b
+        and     esi, 7
+        mov     r8, 1
+        mov     rax, rcx
+        mov     ecx, esi
+        shl     r8, cl
+        not     r8b
+        mov     rsi, [rbp+TC_MEM]
+        and     [rsi+rax], r8b
         lea     rax, [r15+1]
         inc     r14
         jmp     v_dispatch

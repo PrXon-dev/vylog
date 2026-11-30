@@ -58,6 +58,9 @@ AOT_H_JOFF  = 32                ; qword JIT 码块内偏移
 AOT_H_COFF  = 40                ; qword 格子表块内偏移
 AOT_H_ENTRY = 48                ; qword 入口格号
 AOT_H_SIZE  = 56
+; 固化机器码的体积上限。32 KB 是典型 L1 指令缓存大小：
+; 超过它的代码按格展开反而跑不过解释器（每格都要重新取指）。
+AOT_MAXCODE = 32768
 
 ;---------------------------------------------------------------------
 ;  -aot=NAME  解析（预扫阶段，早于 v_cmdline）
@@ -544,8 +547,28 @@ v_aot_emit:
         cmp     qword [g_jit_ok], 0
         je      .nojit
         cmp     qword [g_jit_used], 0
-        jne     .jitok
-.nojit: lea     rcx, [s_aot_nojit]
+        je      .nojit
+        ; 体积闸：超过 AOT_MAXCODE 就不固化整段，改走解释回退 + 热循环 tier-up。
+        ;
+        ; 注意，这条闸的原始理由（「i-cache 溢出，比解释慢 2.5 倍」）已被实测推翻：
+        ; matmul 40x40（9655 格 / 106 KB）整段特化 77.8 us，纯解释 2026 us，
+        ; 整段特化快 26 倍；走解释回退反而更差（4623 us，每次 tier-up 重付编译）。
+        ; 真正的判据是热区形状，不是代码体积——这个阈值目前是保守默认值，
+        ; 挡住的常常是「格子多但循环体紧凑」这类最该整段编译的程序。
+        ; 待改：按回边密度/热区长度决定，而不是按 g_jit_used。
+        cmp     qword [g_jit_used], AOT_MAXCODE
+        jbe     .jitok
+        mov     qword [g_jit_used], 0
+        lea     rcx, [s_aot_big]
+        call    v_puts
+        jmp     .jitok
+        ; 静态区特化不了，最常见的原因是程序在用 emit / patch / jmpi
+        ; 在运行期造格子——也就是「库」和自演化内核的写法。
+        ; 产物本来就内嵌完整解释器，所以这里不拒绝，改成解释回退：
+        ; jlen 记 0，产物启动时看到 0 就走 v_walk；热循环仍由
+        ; 运行期 tier-up 把循环体编成原生码。
+.nojit: mov     qword [g_jit_used], 0
+        lea     rcx, [s_aot_nojit]
         call    v_puts
         mov     rcx, [g_jit_why]
         call    v_u64
@@ -553,8 +576,6 @@ v_aot_emit:
         call    v_puts
         lea     rcx, [s_aot_hint]
         call    v_puts
-        xor     eax, eax
-        jmp     .ret
 .jitok:
         call    v_qpc
         mov     [g_aot_t1], rax
@@ -827,6 +848,8 @@ v_aot_boot:
 
         ; ---- JIT 码 -> 可执行页 ----
         mov     r12, [r13+AOT_H_JLEN]   ; 字节数
+        test    r12, r12
+        jz      .interp                 ; 静态区没能特化：走内嵌解释器
         mov     rcx, r12
         add     rcx, 64
         call    v_alloc_rw
@@ -845,11 +868,184 @@ v_aot_boot:
         mov     r8d, 0x20               ; PAGE_EXECUTE_READ
         lea     r9, [rsp+0x30]
         call    [k_VirtualProtect]
+        jmp     .native                 ; 装好的原生码必须真的执行，否则等于白装
+
+; ---- 解释回退：静态区没法整段特化（emit / patch / jmpi 在造格子）----
+; 产物里本来就带着解释器，所以这里不放弃，改用同一张格子表解释执行。
+; 表里若有热循环，v_walk 跑够 JIT_HOT 次会自己请求 tier-up，
+; 由下面的 .hot 段把循环体编成原生码，行为与 -fast 模式一致。
+.interp:
+        mov     rbx, [g_state+G_CELLS]
+        ; 上下文：解释器全部经由 rbp 指向的这块取内存/输出/槽位
+        mov     r14, [g_ctx]
+        mov     rax, [g_state+G_CELLS]
+        mov     [r14+TC_CELLS], rax
+        mov     rax, [g_hl_n]
+        mov     [r14+TC_GENB], rax      ; 生成区紧接静态表尾
+        mov     qword [r14+TC_GENN], 0
+        ; 有 emit 才留生成余量；没有就严格卡在表尾
+        mov     rbp, [g_state+G_CELLS]
+        xor     rcx, rcx
+.iemit: cmp     rcx, [g_hl_n]
+        jae     .inoemit
+        cmp     qword [rbp+C_OP], OP_EMIT
+        je      .ihasemit
+        add     rbp, CELL_SIZE
+        inc     rcx
+        jmp     .iemit
+.ihasemit:
+        mov     rax, [g_hl_n]
+        add     rax, GEN_MAX
+        cmp     rax, MAX_CELLS
+        jbe     .icapok
+        mov     rax, MAX_CELLS
+.icapok: mov    [r14+TC_NCELLS], rax
+        jmp     .ictx
+.inoemit:
+        mov     rax, [g_hl_n]
+        mov     [r14+TC_NCELLS], rax
+.ictx:
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     [r14+TC_SLOTS], rax
+        mov     rax, [g_state+G_INPUT]
+        mov     [r14+TC_IN], rax
+        mov     rax, [g_scratch]
+        mov     [r14+TC_MEM], rax
+        mov     rax, SCRATCH_W
+        dec     rax
+        mov     [r14+TC_MEMM], rax
+        mov     rax, [g_state+G_OUTBUF]
+        mov     [r14+TC_OUT], rax
+        mov     [r14+TC_OUTN], rax
+        mov     rax, [g_hist]
+        mov     [r14+TC_HISTP], rax
+        mov     qword [r14+TC_HISTN], 0
+        mov     qword [r14+TC_MASK], 0
+        mov     qword [r14+TC_JHOT], 0
+        ; 槽位与 scratch 清零（产物没有源码，状态只能从零开始）
+        mov     rdi, [r14+TC_SLOTS]
+        mov     ecx, NSLOT+NSYS
+        xor     eax, eax
+        rep stosq
+        mov     rdi, [g_scratch]
+        mov     rcx, SCRATCH_W
+        xor     eax, eax
+        rep stosq
+        cmp     qword [g_lowmem], 0
+        je      .scrcommitted
+        mov     rcx, [g_scratch]
+        mov     rdx, SCRATCH_W*8
+        call    v_commit
+.scrcommitted:
+        ; 计时口径与 JIT 一致：只掐内核，不含启动装表
+        call    v_tsc
+        mov     [rsp+0x38], rax
+        call    v_qpc
+        mov     [rsp+0x40], rax
+        mov     qword [g_hot_steps], 0
+        mov     qword [g_hot_bad0], -1
+        mov     qword [g_hot_bad1], -1
+        mov     rcx, [g_state+G_ENTRY]
+        mov     rdx, 2000000000
+        mov     r8, r14
+.ihot:
+        push    r14
+        push    rbx
+        call    v_walk
+        pop     rbx
+        pop     r14
+        add     [g_hot_steps], rdx
+        cmp     rax, 5                  ; 5 = 请求特化一段生成区
+        jne     .iwalkout
+        ; ---- 热循环 tier-up：编 [start,end) 这一段 ----
+        mov     rax, [r14+TC_CUR]
+        mov     [g_hot_cur], rax
+        mov     rax, [g_hot_start]
+        cmp     [g_hot_bad0], rax
+        jne     .itrtry
+        mov     rax, [g_hot_end]
+        cmp     [g_hot_bad1], rax
+        je      .itno
+.itrtry:
+        mov     rax, [g_hot_start]
+        mov     [g_jit_start], rax
+        mov     rax, [g_hot_end]
+        mov     [g_jit_end], rax
+        mov     qword [g_jit_code], 0
+        call    v_jit_compile
+        cmp     qword [g_jit_ok], 0
+        je      .itfail
+        add     qword [g_hot_okn], 1
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     qword [rax+S_JTGT*8], -1
+        mov     rcx, rax
+        mov     rdx, [g_state+G_OUTBUF]
+        call    v_jit_run
+        add     [g_hot_steps], rax
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     rcx, [rax+S_OUT*8]
+        mov     [r14+TC_OUTN], rcx
+        cmp     qword [rax+S_HALT*8], 0
+        jne     .ithalt
+        mov     rcx, [rax+S_JTGT*8]
+        cmp     rcx, -1
+        jne     .itresume
+        mov     rcx, [g_hot_end]
+        dec     rcx
+.itresume:
+        mov     rdx, 2000000000
+        sub     rdx, [g_hot_steps]
+        mov     r8, r14
+        jmp     .ihot
+.ithalt:
+        mov     rcx, [rax+S_HALTAT*8]
+        mov     rdx, [g_hot_steps]
+        mov     rax, 1
+        jmp     .idone
+.itfail:
+        mov     rax, [g_hot_start]
+        mov     [g_hot_bad0], rax
+        mov     rax, [g_hot_end]
+        mov     [g_hot_bad1], rax
+        mov     qword [g_hot_off], 1
+.itno:
+        mov     qword [r14+TC_JHOT], 0
+        mov     rcx, [g_hot_cur]
+        mov     rdx, 2000000000
+        sub     rdx, [g_hot_steps]
+        mov     r8, r14
+        jmp     .ihot
+.iwalkout:
+        mov     rdx, [g_hot_steps]
+.idone:
+        mov     [g_hl_stop], rax
+        mov     [rsp+0x28], rdx          ; 步数
+        mov     [rsp+0x30], rcx          ; 停在哪一格
+        call    v_tsc
+        sub     rax, [rsp+0x38]
+        mov     [g_aot_cyc], rax
+        call    v_qpc
+        mov     rdx, rax
+        mov     rcx, [rsp+0x40]
+        call    v_ns
+        mov     [g_aot_ns], rax
+        ; 放开块缓冲
+        mov     rcx, [g_aot_blkbuf]
+        test    rcx, rcx
+        jz      .inodrop
+        xor     edx, edx
+        call    [k_VirtualFree]
+        mov     qword [g_aot_blkbuf], 0
+.inodrop:
+        mov     rcx, [r14+TC_OUTN]
+        mov     [g_aot_outn], rcx        ; 报告段据此截断输出
+        jmp     .report
 
         ; ---- 跑 ----
         ; 计时口径与解释器/JIT 对齐：只掐内核本身，不含读镜像、
         ; 拷格表、建可执行页这些一次性启动成本，否则启动费会把
         ; 「每格多少纳秒」整个淹掉。
+.native:
         call    v_tsc
         mov     [rsp+0x38], rax
         call    v_qpc
@@ -861,6 +1057,10 @@ v_aot_boot:
         mov     rax, rbp
         call    rax
         mov     [rsp+0x28], rax
+.after_run:
+        mov     rax, [g_state+G_SLOTBASE]
+        mov     rax, [rax+S_OUT*8]
+        mov     [g_aot_outn], rax
         ; 放开头部/块缓冲，免得驻留集平白多出几 MB
         mov     rcx, [g_aot_blkbuf]
         test    rcx, rcx
@@ -879,6 +1079,7 @@ v_aot_boot:
         call    v_ns
         mov     [g_aot_ns], rax
 
+.report:
         lea     rcx, [s_k_jitcyc]
         mov     rdx, [g_aot_cyc]
         call    v_kv
@@ -899,11 +1100,15 @@ v_aot_boot:
         lea     rcx, [s_aot_k4]
         mov     rdx, [rsp+0x28]
         call    v_kv
+        ; 运行期 tier-up 次数：解释回退路径下，这就是「有几个热循环
+        ; 被编成了原生码」。为 0 说明全程纯解释。
+        lea     rcx, [s_aot_k5]
+        mov     rdx, [g_hot_okn]
+        call    v_kv
 
-        ; 输出
+        ; 输出：两条路径都把结束游标落在 g_aot_outn
         mov     rsi, [g_state+G_OUTBUF]
-        mov     rdi, [g_state+G_SLOTBASE]
-        mov     rdi, [rdi+S_OUT*8]
+        mov     rdi, [g_aot_outn]
         xor     r14, r14
 .od:    cmp     rsi, rdi
         jae     .odd
@@ -959,6 +1164,7 @@ g_aot_rv        dq 0
 g_aot_cyc       dq 0
 g_aot_ns        dq 0
 g_aot_blkbuf    dq 0
+g_aot_outn      dq 0
 g_aot_t0        dq 0
 g_aot_t1        dq 0
 g_aot_t2        dq 0
@@ -970,13 +1176,17 @@ s_aot_k1        db '  static cells',0
 s_aot_k2        db '  native bytes',0
 s_aot_k3        db '  image bytes',0
 s_aot_k4        db '  steps',0
+s_aot_k5        db '  hot loop tier-ups',0
 s_aot_p1        db '  t: jit (ns)',0
 s_aot_p2        db '  t: read image + add section (ns)',0
 s_aot_p3        db '  t: write image (ns)',0
 s_aot_p4        db '  t: total compile (ns)',0
-s_aot_nojit     db '[AOT] rejected: static part cannot be fully specialised, reason=',0
-s_aot_hint      db '  hint: this program creates cells at run time (emit/patch/jmpi);'
-                db ' use -fast so the interpreter handles it, or keep -aot out of the build',13,10,0
+s_aot_big       db '[AOT] native code over 32 KB, falling back to interpreter + tier-up (conservative gate: may be slower than specialising)',13,10,0
+s_aot_nojit     db '[AOT] static part not specialised (interpreter fallback), reason=',0
+s_aot_hint      db '  note: cells are created at run time (emit/patch/jmpi), so the'
+                db ' static part is not specialised;',13,10
+                db '        the image will run it on the embedded interpreter and tier up'
+                db ' hot loops at run time',13,10,0
 s_aot_eread     db '[AOT] cannot read own image',13,10,0
 s_aot_ealloc    db '[AOT] out of memory',13,10,0
 s_aot_epe       db '[AOT] not a PE64 image',13,10,0

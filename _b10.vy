@@ -1,0 +1,10 @@
+var s0 = 0
+var s1 = 0
+var s2 = 0
+var ra = 0        ; 槽 3：返回格号
+var a  = 0        ; 槽 4：参数 a / 返回值
+var b  = 0        ; 槽 5：参数 b
+var tb  = 0
+var lb  = 0
+var eb  = 0
+lb  = emit(lt, 4, 5)      ; +0: a<b ?  -> 真跳 g3，假跳 g1

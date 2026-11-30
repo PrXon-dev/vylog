@@ -1676,8 +1676,9 @@ v_jit_compile:
         ; 被消除的 ldi：整格不发，但它仍然是一次「执行」（步数要算）
         cmp     qword [g_jit_dead+r13*8], 0
         je      .kb
-        ; 这条 ldi 不发码，但它的常量要登记，下一格才能用立即数比较
-        mov     rcx, [r14+0]           ; 占位，r14 尚未指向本格
+        ; 这条 ldi 不发码，但它的常量要登记，下一格才能用立即数比较。
+        ; 注意 r14 在这里还没有指向本格（它在 .kb 之后才赋值），
+        ; 所以只能按 r13 现算格指针，绝不能读 [r14]。
         mov     rax, r13
         shl     rax, 6
         add     rax, [g_state+G_CELLS]
@@ -4066,7 +4067,7 @@ v_jit_dce:
         mov     rax, [g_jit_ccop]
         call    .foldable_b
         test    rax, rax
-        jz      .rd_b_bad
+        jz      .rd_b_arr
         cmp     rcx, JIT_NSLOT
         jae     .rd_t
         cmp     qword [g_jit_pend2+rcx*8], -1
@@ -4075,6 +4076,16 @@ v_jit_dce:
         jne     .rd_b_bad              ; 跨过落点后不再折，退化成真读
         jmp     .rd_t
 .rd_b_bad:
+        call    .mark_bad
+        jmp     .rd_t
+
+.rd_b_arr:
+        ; 数组类（ldax/stax/ldb/stb/bt/bts/btr）的 B 位是打包值
+        ; (base<<32 | 下标槽)，下标槽藏在低 16 位。直接拿打包值去比
+        ; JIT_NSLOT 永远越界，于是「装下标的 ldi」被当成死代码删掉，
+        ; 地址就沿用了上一个残留值——base=0 时打包值恰好等于槽号，
+        ; 所以只有带真实基址的数组（age[1] 这种）才会暴露。
+        and     ecx, 0FFFFh
         call    .mark_bad
 
 .rd_t:  ; ---- TTRUE 位读（只有 madd；maddi 的 TTRUE 是立即数）

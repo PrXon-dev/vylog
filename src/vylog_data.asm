@@ -339,6 +339,8 @@ kern_table:
   k_GetModuleFileNameA        dq RVA _GetModuleFileNameA
   k_GetLastError              dq RVA _GetLastError
   k_GetLogicalProcessorInformationEx dq RVA _GetLogicalProcessorInformationEx
+  k_CreateEventW              dq RVA _CreateEventW
+  k_SetEvent                  dq RVA _SetEvent
   dq 0
 
 kern_name db 'KERNEL32.DLL',0
@@ -409,6 +411,12 @@ _SetFilePointer dw 0
 align 8
 _GetLogicalProcessorInformationEx dw 0
   db 'GetLogicalProcessorInformationEx',0
+align 8
+_CreateEventW dw 0
+  db 'CreateEventW',0
+align 8
+_SetEvent dw 0
+  db 'SetEvent',0
 align 8
 _K32GetProcessMemoryInfo dw 0
   db 'K32GetProcessMemoryInfo',0

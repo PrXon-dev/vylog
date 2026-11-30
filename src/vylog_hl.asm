@@ -3547,7 +3547,21 @@ v_phase_hl:
         cmp     r9, OP_HALT
         je      .nxok
         xor     r8d, r8d
-.nxok:  mov     rax, [rbx+C_TTRUE]
+.nxok:
+        ; C_TTRUE / C_TFALSE 不是每个操作码都当「边」用：
+        ; bti/btri/ldbi/stbi 的 TTRUE 是位下标，emit/patch 的 T/F 是槽号，
+        ; madd/maddi 的 TTRUE 是第三个源槽。把这些当格号检查会把
+        ; 正确的程序误判成「跳转越界」。只有真带分支的四条才查。
+        mov     rax, r9
+        cmp     rax, OP_JZ
+        je      .tchk
+        cmp     rax, OP_JNZ
+        je      .tchk
+        cmp     rax, OP_LT
+        je      .tchk
+        cmp     rax, OP_JMPI
+        jne     .b1c
+.tchk:  mov     rax, [rbx+C_TTRUE]
         cmp     rax, [g_hl_n]
         jb      .ttok
         xor     r8d, r8d

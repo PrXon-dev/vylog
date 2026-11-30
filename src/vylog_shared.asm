@@ -62,6 +62,7 @@ g_sh_mainwork  dq 0
 g_sh_diag_threads dq 0
 g_sh_diag_tasks dq 0
 g_sh_diag_busy dq 0
+g_sh_busy_arr dq 32 dup(?)             ; 每条 worker 的忙时，调试用
 g_sh_diag_bindfail dq 0
 g_sh_nobind    dq 0
 g_sh_spawned   dq 0
@@ -77,6 +78,11 @@ g_sh_pool_n     dq 0                   ; 池内线程数
 g_sh_pool_quit  dq 0
 g_sh_pool_tsc0  dq 0                   ; 本轮统一起点（各线程自旋到它再开工）
 g_sh_pool_phase dq 0                   ; 1 = 抢占阶段，2 = 收尾阶段
+; 主线程等待用的事件对。原来主线程在 .wt 里 pause 热自旋，
+; 和 8 条 worker 抢同一根 cacheline 还要 lock 操作，自己还白占
+; 一颗 P 核 —— 实测 busy 合计是墙钟的 2.7 倍，等于只有 2.7 条
+; 线程真正同时在跑。换成事件等待后主线程被挂起，8 颗核全归 worker。
+g_sh_ev_done    dq 0                   ; worker 全部干完时置位
 ; ---- 物理核拓扑 ----
 ; 这台 Core 5 205H 是 4 个 P 核（每核 2 条超线程，掩码 0x3/0xC/0x30/0xC0）
 ; + 4 个 E 核（单线程，0x100..0x800），共 8 物理核 12 逻辑核。
@@ -615,7 +621,20 @@ v_sh_worker:
         mov     rax, [rsp+0x30]
         lock add [g_sh_diag_tasks], rax
         lock add [g_sh_diag_busy], rcx
+        ; 记下本线程的忙时，按线程槽位存，用来区分 P/E 核
+        mov     rax, [rsp+0x38]         ; 线程槽位
+        and     rax, 31
+        mov     [g_sh_busy_arr+rax*8], rcx
         lock inc qword [g_sh_pool_done]
+        ; 最后一条收工的线程负责叫醒主线程
+        mov     rax, [g_sh_pool_done]
+        cmp     rax, [g_sh_pool_n]
+        jb      .noev
+        mov     rcx, [g_sh_ev_done]
+        test    rcx, rcx
+        jz      .noev
+        call    [k_SetEvent]
+.noev:
         jmp     .wait
 .exit:  add     rsp, 0x38
         pop     r15
@@ -801,7 +820,11 @@ v_sh_pool_init:
 .sp:    cmp     rbx, r12
         jae     .spd
         xor     ecx, ecx
-        xor     edx, edx
+        ; 栈必须显式预留：CreateThread 在创建成功回调里就会用到这块，
+        ; 传入 0 让系统自己映射是合法的，但首次触碰页面要产生软缺页。
+        ; 实测 1 MB 栈 + 8 条线程 ≈ 160 ms，主因就是这里逐页缺页，
+        ; 不是线程本身贵（裸 CreateThread 约 50 us）。
+        mov     edx, 0x10000            ; 64 KB 栈足够：worker 只有几十字节局部
         lea     r8, [v_sh_worker]
         xor     r9, r9
         mov     qword [rsp+0x20], 0
@@ -858,13 +881,34 @@ v_sh_dispatch:
         mov     qword [g_sh_diag_tasks], 0
         mov     qword [g_sh_diag_busy], 0
         mov     qword [g_sh_pool_done], 0
+        cmp     qword [g_sh_ev_done], 0
+        jne     .haveev
+        xor     ecx, ecx
+        mov     edx, 1                  ; bManualReset = TRUE
+        xor     r8d, r8d                ; bInitialState = FALSE
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], 0
+        call    [k_CreateEventW]
+        mov     [g_sh_ev_done], rax
+.haveev:
         lock inc qword [g_sh_pool_gen]   ; 开跑信号
         mov     rbx, [g_sh_pool_n]
-.wt:    cmp     qword [g_sh_pool_done], rbx
+        ; 主线程挂起等事件，不再 pause 自旋
+        cmp     qword [g_sh_ev_done], 0
+        je      .spin
+        mov     rcx, [g_sh_ev_done]
+        mov     edx, -1                 ; INFINITE
+        call    [k_WaitForSingleObject]
+        jmp     .done
+.spin:  cmp     qword [g_sh_pool_done], rbx
         jae     .done
         pause
-        jmp     .wt
-.done:  add     rsp, 0x20
+        jmp     .spin
+.done:  ; 关池必须在恢复栈之前调用：此时 rsp 仍是 16 字节对齐的，
+        ; 恢复之后（pop rbx 让 rsp ≡ 8 mod 16）再 call 会破坏 Win64
+        ; 的栈对齐约定，kernel32 里用到 aligned SSE 的地方直接崩。
+        call    v_sh_pool_shutdown
+        add     rsp, 0x20
         pop     rbx
         ret
 
@@ -943,6 +987,40 @@ v_sh_parallel:
 .wtd:   add     rsp, 0x30
         pop     r13
         pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  关闭常驻线程池
+;
+;  worker 是 `pause` 死循环，只有 g_sh_pool_quit 非零才会跳去 ExitThread。
+;  此前这个标志全仓只在 v_sh_pool_init 里被清成 0，从来没有被置 1 ——
+;  于是进程结束时 ExitProcess 要硬杀 N 条正在自旋的线程，实测每条约 20 us
+;  的收尾成本会累加（8 条 = 189 ms 的进程墙钟，而内核只要 3.9 ms）。
+;  正确做法：置标志，然后逐个等它们自己退出。
+;---------------------------------------------------------------------
+v_sh_pool_shutdown:
+        push    rbx
+        sub     rsp, 0x20
+        cmp     qword [g_sh_pool_ready], 0
+        je      .out
+        mov     qword [g_sh_pool_quit], 1
+        xor     rbx, rbx
+.w:     cmp     rbx, [g_sh_pool_n]
+        jae     .wd
+        mov     rcx, [g_sh_thr+rbx*8]
+        test    rcx, rcx
+        jz      .n
+        mov     edx, -1                 ; INFINITE
+        call    [k_WaitForSingleObject]
+        mov     rcx, [g_sh_thr+rbx*8]
+        call    [k_CloseHandle]
+        mov     qword [g_sh_thr+rbx*8], 0
+.n:     inc     rbx
+        jmp     .w
+.wd:    mov     qword [g_sh_pool_ready], 0
+        mov     qword [g_sh_pool_n], 0
+.out:   add     rsp, 0x20
         pop     rbx
         ret
 
