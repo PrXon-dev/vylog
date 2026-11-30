@@ -224,7 +224,7 @@ e_depth  db 'nesting too deep',0
 e_dup    db 'variable already defined',0
 e_lbldup db 'label defined twice: @',0
 e_lblcol db 'label needs a colon: @name:',0
-e_sysno  db 'sys() index must be a literal in 0..7',0
+e_sysno  db 'sys() index must be a literal in 0..12',0
 
 s_hl_head   db 13,10,'compile error:',13,10,0
 s_hl_at     db '  line ',0

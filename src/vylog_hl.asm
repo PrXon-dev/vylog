@@ -1521,7 +1521,7 @@ hl_sysatom:
         cmp     al, '9'
         ja      .sbad
         call    hl_num
-        cmp     rax, 8
+        cmp     rax, SYS_COUNT
         jae     .sbadsys
         mov     r15, rax                ; syscall index
         mov     rbx, -1                 ; arg0
@@ -4401,7 +4401,10 @@ v_phase_hl:
         mov     rax, [g_state+G_SLOTBASE]
         mov     qword [rax+S_JTGT*8], -1
         mov     rcx, rax
-        mov     rdx, [g_state+G_OUTBUF]
+        ; 输出游标必须取直活的 S_OUT，不能取 TC_OUTN：
+        ; 热点是在 v_walk 内部命中的，TC_OUTN 只在
+        ; v_walk 退出时才写回，此刻还是卷开头的值。
+        mov     rdx, [rax+S_OUT*8]
         call    v_jit_run
         add     [g_hot_steps], rax
         mov     rax, [g_state+G_SLOTBASE]

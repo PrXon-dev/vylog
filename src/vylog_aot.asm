@@ -979,7 +979,7 @@ v_aot_boot:
         mov     rax, [g_state+G_SLOTBASE]
         mov     qword [rax+S_JTGT*8], -1
         mov     rcx, rax
-        mov     rdx, [g_state+G_OUTBUF]
+        mov     rdx, [rax+S_OUT*8]
         call    v_jit_run
         add     [g_hot_steps], rax
         mov     rax, [g_state+G_SLOTBASE]

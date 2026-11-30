@@ -78,6 +78,7 @@ g_jit_leaw      dq 0      ; 该立即数宽度（1 / 4）
 g_jit_leak      dq 0      ; 该 lea 已累计进立即数的格数
 g_jit_leabr     dq 0      ; 该 lea 之后已发过跨块跳转（不能再并）
 g_jit_res       dq 0
+g_jit_outcur    dq 0      ; 调用方传的输出游标（v_tsc 会毁 rdx）
 g_jit_ais       dq 0
 g_jit_aval      dq 0
 g_jit_bis       dq 0
@@ -4791,6 +4792,10 @@ v_jit_alloc:
 ;  跑一次内核：rcx = 槽数组，rdx = 输出游标 -> rax = 步数
 ;---------------------------------------------------------------------
 v_jit_run:
+        ; rdx = 输出游标，由调用方传。
+        ; 必须在第一条指令就存起来：下面的 v_tsc 会把
+        ; rcx/rdx 写烂，而 rdx 是单一不可恢复的通道。
+        mov     [g_jit_outcur], rdx
         push    rbx
         push    rbp
         push    rsi
@@ -4831,8 +4836,11 @@ v_jit_run:
         dec     qword [g_bench_i]
         jnz     .bN
         jmp     .bdone
-.b1:    mov     rcx, [g_state+G_SLOTBASE]
-        mov     rdx, [g_state+G_OUTBUF]
+.b1:    mov     rdx, [g_jit_outcur]
+        mov     rcx, [g_state+G_SLOTBASE]
+        ; 输出游标由调用方给：热区重入时必须接着
+        ; 上一段继续写，从头写会覆掉已打印的值。
+        ; rdx 已由调用方按当前游标设好。
         mov     r8, [g_scratch]
         call    qword [g_jit_code]
         mov     [g_jit_res], rax

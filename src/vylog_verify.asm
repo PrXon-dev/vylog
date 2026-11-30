@@ -207,7 +207,7 @@ hl_verify:
         jc      .bad
         ; B is the syscall index (an immediate); it must be in range.
         mov     rax, r15
-        cmp     rax, 8
+        cmp     rax, SYS_COUNT
         jae     .bad
         ; the three argument slots; -1 means "absent".
         mov     rax, [rbx+C_TTRUE]

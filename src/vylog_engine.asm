@@ -848,7 +848,31 @@ SYS_ACCEPT     = 4
 SYS_RECV       = 5
 SYS_SEND       = 6
 SYS_CLOSESOCK  = 7
-SYS_COUNT      = 8
+;
+;  ---- 文件 (8..12) ----
+;
+;  同一扇门宽了五个号。程序里唯一能「命名文件」的方式是可变址的字节
+;  数组，所以这里的 path 一律是 scratch 里的 word 下标，那里已经放着
+;  一个 NUL 结尾的文件名。数据同理：word 下标 + 长度，u8[] 可以直接
+;  交给 OS，中间不需要拷贝。
+;
+;  8  fopen(path, len)   -> handle，失败 -1
+;  9  fread(fh, buf, len)-> 读到的字节数，EOF 是 0
+;  10 fwrite(fh, buf, len)-> 写出的字节数
+;  11 fclose(fh)         -> 0
+;  12 fsize(fh)          -> 文件字节数
+;
+;  故意不给 seek：格子模型是顺序扫描器，而所有催生这组调用的场景
+;  （读进来、过滤、写回去）都是往前走。有了 seek，程序就能四处乱跳，
+;  那正是这门语言存在的意义要避开的形状。
+;
+SYS_FOPEN      = 8
+SYS_FREAD      = 9
+SYS_FWRITE     = 10
+SYS_FCLOSE     = 11
+SYS_FSIZE      = 12
+SYS_COUNT      = 13
+
 
 h_sys:
         ; NOTE: r11 is the resident op_table pointer and r10 the resident
@@ -894,6 +918,16 @@ h_sys:
         je      .accept
         cmp     rax, SYS_CLOSESOCK
         je      .close
+        cmp     rax, SYS_FOPEN
+        je      .fopen
+        cmp     rax, SYS_FREAD
+        je      .fread
+        cmp     rax, SYS_FWRITE
+        je      .fwrite
+        cmp     rax, SYS_FCLOSE
+        je      .fclose
+        cmp     rax, SYS_FSIZE
+        je      .fsize
         jmp     .bufop
 
 .wsa:   mov     ecx, 0x202              ; version 2.2
@@ -938,6 +972,72 @@ h_sys:
         call    [k_recv]
         jmp     .done
 .send:  call    [k_send]
+        jmp     .done
+
+; ---- 文件 ----
+;  path / buf 都是 scratch 的 word 下标，这里换算成真地址。
+;  shl 3 + TC_MEM 与 recv/send 用的是同一条换算，程序可以把 u8[] 直接
+;  交给 OS，中间没有拷贝。
+.fopen: ; rcx = path word, rdx = len, r8 = mode (0 读 / 1 写)
+        ; CreateFileA 有七个参数，第 5..7 个走栈：[rsp+0x20..0x30]。
+        ; 本帧 0x40 够用，且此时 syscall 号已经用完，[rsp+0x28] 可以覆盖。
+        mov     rax, rcx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     rcx, rax                ; rcx = path 地址
+        mov     r10, GENERIC_READ_
+        mov     r11d, OPEN_EXISTING_
+        test    r8, r8
+        jz      .fopenr
+        mov     r10, GENERIC_WRITE_
+        mov     r11d, CREATE_ALWAYS_
+.fopenr:
+        mov     edx, r10d               ; dwDesiredAccess
+        mov     r8d, 1                  ; FILE_SHARE_READ
+        xor     r9d, r9d                ; no security
+        mov     [rsp+0x20], r11         ; dwCreationDisposition
+        mov     qword [rsp+0x28], FILE_ATTR_NORMAL
+        mov     qword [rsp+0x30], 0
+        call    [k_CreateFileA]
+        cmp     rax, -1
+        jne     .done
+        jmp     .done                   ; 失败就是 -1，原样回给程序
+
+.fread: ; rcx = fh, rdx = buf word, r8 = len
+        mov     rax, rdx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     rdx, rax                ; lpBuffer
+        lea     r9, [g_state+G_IOB]
+        mov     qword [rsp+0x20], 0
+        call    [k_ReadFile]
+        test    rax, rax
+        jz      .iozero
+        mov     eax, dword [g_state+G_IOB]
+        jmp     .done
+.fwrite: ; rcx = fh, rdx = buf word, r8 = len
+        mov     rax, rdx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     rdx, rax
+        lea     r9, [g_state+G_IOB]
+        mov     qword [rsp+0x20], 0
+        call    [k_WriteFile]
+        test    rax, rax
+        jz      .iozero
+        mov     eax, dword [g_state+G_IOB]
+        jmp     .done
+.iozero:
+        xor     eax, eax
+        jmp     .done
+.fclose:
+        call    [k_CloseHandle]
+        xor     eax, eax
+        jmp     .done
+.fsize: ; GetFileSize 只回低 32 位；>4GB 的文件这个数不完整，够用
+        xor     edx, edx
+        call    [k_GetFileSize]
+        jmp     .done
 .done:  mov     rcx, [rdi+C_A]          ; rdx/rcx are dead by now; rdi is
         mov     [rbx+rcx*8], rax        ; nonvolatile under Win64, so the
                                         ; cell pointer survives the call
@@ -1019,7 +1119,15 @@ v_walk:
         mov     rbp, r8                 ; handlers read their history via rbp
         mov     rbx, [r8+TC_SLOTS]
         mov     r12, [r8+TC_CELLS]
+        ; TC_OUTN 是活着的游标；TC_OUT 只是区域基址。
+        ; v_walk 会被重入，每次从基址重来会覆掉已打印的值。
+        ; 但 TC_OUTN 首次进来前还没被配，所以只有
+        ; TC_OUTN 非零时才用它。
+        mov     rax, [r8+TC_OUTN]
+        test    rax, rax
+        jnz     .outok
         mov     rax, [r8+TC_OUT]
+.outok:
         mov     [rbx+S_OUT*8], rax
         mov     rax, [r8+TC_IN]
         mov     [rbx+S_IN*8], rax
