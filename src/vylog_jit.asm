@@ -1831,6 +1831,9 @@ v_jit_compile:
         je      .c_modi
         cmp     rax, OP_JMPI
         je      .c_jmpi
+        ; sys talks to the OS: not inlinable, hand it to the interpreter
+        cmp     rax, OP_SYS
+        je      .why2
         ; emit / patch 不进内核：它们会重写表本身，而区间内的跳转在编译期
         ; 已经解析成 rel32，改一个字段就可能让整段机器码失效。这类程序
         ; （diff2 那种自演化内核）继续走解释器，收益留给普通热循环。

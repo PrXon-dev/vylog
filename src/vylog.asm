@@ -115,7 +115,14 @@ OP_BTR      = 40            ; 同上，bit = 0（清位）
 OP_BTI      = 41            ; A=目标寄存器 B=基址  TTRUE=下标 -> A = bit
 OP_BTSI     = 42            ; A=值寄存器   B=基址  TTRUE=下标 -> bit = A&1
 OP_BTRI     = 43            ; A=值寄存器   B=基址  TTRUE=下标 -> bit = 0
-OP_COUNT    = 44
+; ---- sys: the one cell that reaches the OS ----
+; A = slot holding the result, B = syscall index (immediate),
+; TTRUE / TFALSE / AUX = argument slots (-1 when absent).
+; This is the only opcode that talks to the operating system. The
+; JIT leaves it to the interpreter: it touches the Win64 calling
+; convention and stack alignment, so it is not inlinable arithmetic.
+OP_SYS      = 44
+OP_COUNT    = 45
 
 GEN_MAX     = 4096          ; 运行期最多能长出多少格（防止把表撑爆）
 JIT_HOT     = 1000          ; 同一 jmpi 目标跳进来多少次后尝试特化那段生成区

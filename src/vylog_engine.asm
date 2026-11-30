@@ -823,6 +823,138 @@ h_jmpi:
         jmp     v_dispatch
 
 ;=====================================================================
+;  sys - the one cell that reaches the OS
+;
+;  A  = slot that receives the result
+;  B  = syscall index (an immediate; the compile-time verifier checks it)
+;  TTRUE / TFALSE / AUX = argument slots, -1 when absent
+;
+;  Why this exists: the grid had 44 integer opcodes and no I/O channel
+;  at all, so "write a normal program" (a server, a file tool) was
+;  impossible -- not for lack of syntax, but for lack of a door. This is
+;  the door, and it stays exactly one cell wide. It is an *extended
+;  core*, not a change to the main loop: the JIT declines it and the
+;  interpreter runs it.
+;
+;  bind() is synthesised: the language passes (fd, port) and the runtime
+;  builds the sockaddr_in. Making every server lay out a 16-byte struct
+;  by hand would be pure tax -- nothing about it is program-specific.
+;=====================================================================
+SYS_WSASTARTUP = 0
+SYS_SOCKET     = 1
+SYS_BIND       = 2
+SYS_LISTEN     = 3
+SYS_ACCEPT     = 4
+SYS_RECV       = 5
+SYS_SEND       = 6
+SYS_CLOSESOCK  = 7
+SYS_COUNT      = 8
+
+h_sys:
+        ; NOTE: r11 is the resident op_table pointer and r10 the resident
+        ; cell count. Do not touch either before saving them -- reading the
+        ; syscall index into r11 first was exactly the bug that crashed the
+        ; first version: the handler "restored" the index into r11 and the
+        ; next dispatch jumped through an integer.
+        mov     rax, [rdi+C_B]          ; syscall index
+        cmp     rax, SYS_COUNT
+        jae     .bad
+        push    r10
+        push    r11
+        sub     rsp, 0x40               ; 0x20 shadow + 0x10 sockaddr_in
+        mov     [rsp+0x28], rax         ; keep the index across the call
+
+        ; --- argument slots -> rcx / rdx / r8, -1 means absent ---
+        xor     ecx, ecx
+        mov     rax, [rdi+C_TTRUE]
+        cmp     rax, -1
+        je      .a1
+        mov     rcx, [rbx+rax*8]
+.a1:    xor     edx, edx
+        mov     rax, [rdi+C_TFALSE]
+        cmp     rax, -1
+        je      .a2
+        mov     rdx, [rbx+rax*8]
+.a2:    xor     r8d, r8d
+        mov     rax, [rdi+C_AUX]
+        cmp     rax, -1
+        je      .a3
+        mov     r8, [rbx+rax*8]
+.a3:
+        mov     rax, [rsp+0x28]
+        cmp     rax, SYS_WSASTARTUP
+        je      .wsa
+        cmp     rax, SYS_SOCKET
+        je      .sock
+        cmp     rax, SYS_BIND
+        je      .bind
+        cmp     rax, SYS_LISTEN
+        je      .listen
+        cmp     rax, SYS_ACCEPT
+        je      .accept
+        cmp     rax, SYS_CLOSESOCK
+        je      .close
+        jmp     .bufop
+
+.wsa:   mov     ecx, 0x202              ; version 2.2
+        lea     rdx, [g_wsadata]
+        call    [k_WSAStartup]
+        jmp     .done
+.sock:  call    [k_socket]              ; rcx=af rdx=type r8=proto
+        jmp     .done
+.listen:
+        call    [k_listen]              ; rcx=fd rdx=backlog
+        jmp     .done
+.accept:
+        xor     edx, edx
+        xor     r8d, r8d
+        call    [k_accept]              ; rcx=fd
+        jmp     .done
+.close: call    [k_closesocket]         ; rcx=fd
+        jmp     .done
+.bind:  ; rcx=fd, rdx=port -> build sockaddr_in at [rsp+0x20]
+        ; Beyond the shadow space: a callee is allowed to scribble on
+        ; [rsp..rsp+0x1f], and bind() reads this struct during the call.
+        mov     word [rsp+0x20], 2      ; AF_INET
+        mov     eax, edx
+        rol     ax, 8                   ; htons
+        mov     [rsp+0x22], ax
+        mov     dword [rsp+0x24], 0     ; INADDR_ANY
+        mov     qword [rsp+0x28], 0
+        lea     rdx, [rsp+0x20]
+        mov     r8d, 16
+        call    [k_bind]                ; rcx=fd rdx=&sa r8=len
+        jmp     .done
+.bufop: ; recv / send (fd, buf word index, len)
+        ; The buffer is ordinary scratch addressed by word index, so a
+        ; program can fill a u8[] by hand and hand it straight over.
+        mov     rax, rdx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     rdx, rax                ; rdx = real address
+        xor     r9d, r9d                ; flags = 0
+        cmp     qword [rsp+0x28], SYS_SEND
+        je      .send
+        call    [k_recv]
+        jmp     .done
+.send:  call    [k_send]
+.done:  mov     rcx, [rdi+C_A]          ; rdx/rcx are dead by now; rdi is
+        mov     [rbx+rcx*8], rax        ; nonvolatile under Win64, so the
+                                        ; cell pointer survives the call
+        add     rsp, 0x40
+        pop     r11
+        pop     r10
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+.bad:   mov     rax, -1
+        mov     rcx, [rdi+C_A]
+        mov     [rbx+rcx*8], rax
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+
+;=====================================================================
 ;  v_walk - the main loop
 ;
 ;   in : rcx = start cell number

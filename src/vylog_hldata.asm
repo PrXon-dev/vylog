@@ -33,7 +33,8 @@ g_hl_sto        dq 0            ; 写路径的 opcode。必须是独立变量：
                                 ; 读路径会重写 g_hl_sop，两者共用一个槽就会把
                                 ; `h[p] = h[p] + 1` 编成再读一次而不是写。
 g_hl_sto2       dq 0            ; 写路径的常量下标版 opcode
-g_hl_stx        dq 0            ; 写路径的下标槽号。同理：r15 会被读路径改成 load 的
+g_hl_stx        dq 0
+g_hl_sq         dq 0            ; sys() third argument slot            ; 写路径的下标槽号。同理：r15 会被读路径改成 load 的
                                 ; opcode，不能跨 hl_expr 当寄存器用。
 g_hl_clbt      dq 0            ; 当前这一格比较的真落点
 g_hl_clbf      dq 0            ; 当前这一格比较的假落点
@@ -111,6 +112,7 @@ op_names:
         dq o_emit, o_patch, o_jmpi
         dq o_ldb, o_stb, o_ldbi, o_stbi
         dq o_bt, o_bts, o_btr, o_bti, o_btsi, o_btri
+        dq o_sys
 
 o_nop   db 'nop',0
 o_ldi   db 'ldi',0
@@ -156,13 +158,14 @@ o_btr   db 'btr',0
 o_bti   db 'bti',0
 o_btsi  db 'btsi',0
 o_btri  db 'btri',0
+o_sys   db 'sys',0
 
 ; 编译错误信息
 hl_msgs:
         dq e_none, e_cells, e_syms, e_mem, e_eq
         dq e_lbrace, e_rbrace, e_rbrack, e_expr, e_cond
         dq e_undef, e_notarr, e_notsca, e_jump, e_op
-        dq e_depth, e_dup, e_lbldup, e_lblcol
+        dq e_depth, e_dup, e_lbldup, e_lblcol, e_sysno
 
 e_none   db 'no error',0
 e_cells  db 'too many cells',0
@@ -183,6 +186,7 @@ e_depth  db 'nesting too deep',0
 e_dup    db 'variable already defined',0
 e_lbldup db 'label defined twice: @',0
 e_lblcol db 'label needs a colon: @name:',0
+e_sysno  db 'sys() index must be a literal in 0..7',0
 
 s_hl_head   db 13,10,'compile error:',13,10,0
 s_hl_at     db '  line ',0

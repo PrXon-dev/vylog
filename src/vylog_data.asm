@@ -51,8 +51,10 @@ op_table:
         dq      h_bti
         dq      h_btsi
         dq      h_btri
+        dq      h_sys
 
 g_state         dq 128 dup(?)
+g_wsadata       dq 64 dup(?)
 g_ctx           dq 0
 g_lowmem        dq 0   ; -lowmem: 输入/输出/历史都按需提交
 g_nocomp        dq 0   ; -nocomp: 只做快速编译（长路径留给解释器）
@@ -311,6 +313,7 @@ s_fatal db 'FATAL: ',0
 section '.idata' import data readable writeable
 
   dd 0,0,0,RVA kern_name,RVA kern_table
+  dd 0,0,0,RVA ws2_name,RVA ws2_table
   dd 0,0,0,0,0
 
 kern_table:
@@ -342,6 +345,20 @@ kern_table:
   k_CreateEventW              dq RVA _CreateEventW
   k_SetEvent                  dq RVA _SetEvent
   dq 0
+
+ws2_table:
+  k_WSAStartup                dq RVA _WSAStartup
+  k_WSACleanup                dq RVA _WSACleanup
+  k_socket                    dq RVA _socket
+  k_bind                      dq RVA _bind
+  k_listen                    dq RVA _listen
+  k_accept                    dq RVA _accept
+  k_recv                      dq RVA _recv
+  k_send                      dq RVA _send
+  k_closesocket               dq RVA _closesocket
+  dq 0
+
+ws2_name db 'WS2_32.DLL',0
 
 kern_name db 'KERNEL32.DLL',0
 
@@ -426,3 +443,31 @@ _GetModuleFileNameA dw 0
 align 8
 _GetLastError dw 0
   db 'GetLastError',0
+align 8
+_WSAStartup dw 0
+  db 'WSAStartup',0
+align 8
+_WSACleanup dw 0
+  db 'WSACleanup',0
+align 8
+_socket dw 0
+  db 'socket',0
+align 8
+_bind dw 0
+  db 'bind',0
+align 8
+_listen dw 0
+  db 'listen',0
+align 8
+_accept dw 0
+  db 'accept',0
+align 8
+_recv dw 0
+  db 'recv',0
+align 8
+_send dw 0
+  db 'send',0
+align 8
+_closesocket dw 0
+  db 'closesocket',0
+

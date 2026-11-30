@@ -84,6 +84,7 @@ E_DEPTH     = 15
 E_DUP       = 16
 E_LBLDUP    = 17
 E_LBLCOL    = 18
+E_SYSNO     = 19            ; sys() index out of range
 E_MAX       = 19
 
 ;---------------------------------------------------------------------
@@ -902,12 +903,24 @@ hl_atom:
         lea     r8, [kw_emit]
         call    hl_kw
         test    rax, rax
+        jz      .nosys
+        call    hl_ws
+        cmp     byte [rsi], '('
+        jne     .nosys
+        mov     rdi, r12
+        call    hl_genatom
+        jmp     .out
+.nosys: mov     rcx, [g_hl_tname]
+        mov     rdx, [g_hl_tlen]
+        lea     r8, [kw_sys]
+        call    hl_kw
+        test    rax, rax
         jz      .nogen
         call    hl_ws
         cmp     byte [rsi], '('
         jne     .nogen
         mov     rdi, r12
-        call    hl_genatom
+        call    hl_sysatom
         jmp     .out
 .nogen:
         ; len(a)：数组长度在编译期已知，直接折成立即数，零额外格
@@ -1254,6 +1267,120 @@ hl_genatom:
 .gbexpr: mov   eax, E_EXPR
 .gberr:   call    hl_err
 .gbout:   add     rsp, 0x20
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  sys(n, a, b, c) atom -- the one cell that reaches the OS
+;    in : rsi -> '('   rdi = destination slot
+;   out: the whole syscall lives in exactly one cell
+;
+;  Shape: A=dest slot, B=index(immediate), TTRUE/TFALSE/AUX=argument slots.
+;  An absent argument is -1: slot 0 is a perfectly good slot and cannot
+;  double as "missing".
+;
+;  The index must be a literal -- the verifier range-checks it. A computed
+;  index would make a cell's meaning depend on runtime data, and a table
+;  whose rows change meaning is no longer a table.
+;---------------------------------------------------------------------
+hl_sysatom:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x20
+        mov     r12, rdi                ; destination slot
+        xor     r14, r14                ; argument temps allocated
+        inc     rsi                     ; skip '('
+        call    hl_ws
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .sbad
+        cmp     al, '9'
+        ja      .sbad
+        call    hl_num
+        cmp     rax, 8
+        jae     .sbadsys
+        mov     r15, rax                ; syscall index
+        mov     rbx, -1                 ; arg0
+        mov     r13, -1                 ; arg1
+        mov     qword [g_hl_sq], -1     ; arg2
+
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .sclose
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        inc     r14
+        mov     rbx, rax
+        mov     rdi, rbx
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .sout
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .sclose
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        inc     r14
+        mov     r13, rax
+        mov     rdi, r13
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .sout
+        call    hl_ws
+        cmp     byte [rsi], ','
+        jne     .sclose
+        inc     rsi
+        call    hl_ws
+        call    hl_talloc
+        inc     r14
+        mov     [g_hl_sq], rax
+        mov     rdi, rax
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .sout
+        call    hl_ws
+.sclose:
+        cmp     byte [rsi], ')'
+        jne     .sbrack
+        inc     rsi
+
+        mov     rcx, OP_SYS
+        mov     r8, r12
+        mov     r9, r15
+        call    hl_emit
+        test    rax, rax
+        jz      .sout
+        mov     [rax+C_TTRUE], rbx
+        mov     [rax+C_TFALSE], r13
+        mov     rcx, [g_hl_sq]
+        mov     [rax+C_AUX], rcx
+        jmp     .sout
+.sbad:  mov     eax, E_EXPR
+        jmp     .serr
+.sbadsys:
+        mov     eax, E_SYSNO
+        jmp     .serr
+.sbrack:
+        mov     eax, E_RBRACK
+        jmp     .serr
+.serr:  call    hl_err
+.sout:  test    r14, r14
+        jz      .sfree
+        push    rax
+        call    hl_tfree
+        pop     rax
+        dec     r14
+        jmp     .sout
+.sfree: add     rsp, 0x20
         pop     r15
         pop     r14
         pop     r13
@@ -3056,6 +3183,7 @@ kw_emit  db 'emit',0
 kw_patch db 'patch',0
 kw_jump  db 'jump',0
 kw_cellw db 'cell',0
+kw_sys   db 'sys',0
 
 ;---------------------------------------------------------------------
 ;  编译错误报告：行号 + 源码行 + 插入符 + 原因

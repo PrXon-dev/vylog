@@ -117,6 +117,8 @@ hl_verify:
         je      .patch
         cmp     r13, OP_JMPI
         je      .jmpi
+        cmp     r13, OP_SYS
+        je      .sys
         ; nop / save / halt：无操作数约束
         jmp     .chknext
 
@@ -146,6 +148,32 @@ hl_verify:
         call    vf_slot
         jc      .bad
         jmp     .chknext
+
+; ---- sys: A=slot, B/TTRUE/TFALSE=slots ----
+.sys:  mov     qword [g_vf_kind], VF_SLOT
+        call    vf_slot_a
+        jc      .bad
+        ; B is the syscall index (an immediate); it must be in range.
+        mov     rax, r15
+        cmp     rax, 8
+        jae     .bad
+        ; the three argument slots; -1 means "absent".
+        mov     rax, [rbx+C_TTRUE]
+        cmp     rax, -1
+        je      .sys2
+        call    vf_slot
+        jc      .bad
+.sys2:  mov     rax, [rbx+C_TFALSE]
+        cmp     rax, -1
+        je      .sys3
+        call    vf_slot
+        jc      .bad
+.sys3:  mov     rax, [rbx+C_AUX]
+        cmp     rax, -1
+        je      .sys4
+        call    vf_slot
+        jc      .bad
+.sys4:  jmp     .chknext
 
 ; ---- jmpi: A=槽 ----
 .jmpi:  mov     qword [g_vf_kind], VF_SLOT
