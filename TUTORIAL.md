@@ -682,8 +682,8 @@ var r = matmul(c, a, b, N)          ; c = a*b，n×n
   `sumv/dotv/mulv/maddv/axpyv` 用的是三次 32×32 分解，**完整 64 位精确**。
 - **基址必须是数组名**。`sumv(a, N)` 可以，`sumv(a[i], N)` 不是基址。
   计算出来的基址仍然可用，但要走 `emit(batch, ...)` 自己填描述符。
-- **`batch` 不进 JIT**。和 `sys` 一样，遇到它整段回退解释器。它不是热点里
-  反复执行的东西——一格本来就干完了整个数组。
+- **`batch` 会进 JIT**。它被编成一段原生调用，不再让整段程序回退解释器。
+  一格本来就干完了整个数组，所以它的开销主要在启动，不在热路径。
 
 ### 9.3 什么时候该用
 
@@ -726,7 +726,7 @@ var r = matmul(c, a, b, N)          ; c = a*b，n×n
 - **库的 ABI 槽要是滑出前 6 个变量，会静默失效**。实测把槽 3/4/5 挤到第 10 位后，
   程序不报错、不崩溃，只是**输出为空**。这条没有编译期检查，只能靠「顺序即 ABI」的纪律。
 - **计算型 SIMD 只有 `batch` 这一条路**。十一个内核之外没有向量化；
-  普通格子仍然是标量执行，且 `batch` 不进 JIT。
+  普通格子仍然是标量执行，`batch` 格编成一次原生调用。
 - **浮点是 f64，只有 16 个操作码**（`fadd/fsub/fmul/fdiv`、四条立即数版、
   `ftoi/itof/fneg/fsqrt`、`fout/fouti`、`flt/flti`）。没有 f32，没有混合精度。
   类型靠「表达式里出现过浮点值」推断，所以 `var x = 0` 之后写 `x = 1.5`
@@ -790,7 +790,7 @@ patch(cell, field, value) ; 改一格的一个字段
 jump 变量                 ; 跳到变量里放着的格号
 cell(@label)              ; 取标签的格号
 
-; 向量单元（一格干完整个数组，不进 JIT）
+; 向量单元（一格干完整个数组，会编成一次原生调用）
 sumv(a, n)  dotv(a, b, n)  minv(a, n)  maxv(a, n)
 addv(c, a, b, n)   am2v(c, a, b, n)   mulv(c, a, b, n)
 maddv(c, a, b, n)  axpyv(c, a, k, n)  absv(c, a, n)
