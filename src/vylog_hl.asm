@@ -4709,6 +4709,14 @@ v_phase_hl:
         mov     [g_hl_q0], rax
         call    v_qpc
         mov     [g_hl_qc], rax          ; 编译起点，供「编译耗时」单独报
+        ; -prof：在尝试特化之前就把计数桩装上。
+        ; 安装本身会置 g_nocomp=1，所以 JIT 不会抢跑。
+        ; 往后放就没用了：那时格子已经被编成原生码，
+        ; 解释器一格都不跑，直方图全是 0（实测踩过这个坑）。
+        cmp     qword [g_prof_on], 0
+        je      .noprof
+        call    v_prof_install
+.noprof:
         ; ---- 先试特化：有回边且全部操作数落在 slot0..9 才编译 ----
         cmp     qword [g_nocomp], 0
         jne     .jitno                  ; -nocomp: 不做一次性特化，直接解释
@@ -4936,6 +4944,11 @@ v_phase_hl:
         call    v_kv
 .nospd:
 
+        ; ---- opcode 热度表 ----
+        cmp     qword [g_prof_on], 0
+        je      .noprof2
+        call    v_prof_report
+.noprof2:
         ; ---- 输出 ----
         lea     rcx, [s_k_outs]
         call    v_puts

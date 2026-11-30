@@ -2361,14 +2361,6 @@ v_jit_compile:
 
 ;----------------- jmp
 .c_jmp: mov     rcx, [r14+C_NEXT]
-        cmp     rcx, r13
-        ja      .cj2
-        call    jx_flush
-        mov     rcx, [r14+C_NEXT]
-        call    jx_uncond_to
-        inc     r13
-        jmp     .cell
-.cj2:           mov     rcx, [r14+C_NEXT]
         call    jx_flush
         call    jx_uncond_to
         inc     r13

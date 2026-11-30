@@ -1207,9 +1207,12 @@ v_dispatch:
         ; 跳转是 Vylog 相对「C 的跳转表」唯一的劣势——C 的 switch 每格
         ; 也要跳一次，但它的表项少、目标集中。内联这两条等于把最热的
         ; 目标从内存取址变成静态比较，分支预测器可以学到。
-        cmp     rax, OP_ADDI
+        ; 内联谁现在走内存（g_inl_op1/2）而不是立即数：-prof 要能把
+        ; 这两条也塞回 op_table 去计数，否则直方图里它们恒为 0——
+        ; 而它们恰恰是最需要被量到的两条。
+        cmp     rax, qword [g_inl_op1]
         je      .inl_addi
-        cmp     rax, OP_LT
+        cmp     rax, qword [g_inl_op2]
         je      .inl_lt
         ; op==0（nop）不能直接放行：生成区里还没写过的格子是全零，走到
         ; 那里说明造出来的块没接出口，顺着零格会滑回 0 号格无限绕圈。

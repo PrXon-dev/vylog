@@ -6,6 +6,13 @@
 ; 主循环处理器表：可写。换掉表项 = 改写语言语义。
 section '.data' data readable writeable
 
+; 分派点内联的两条。正常是 addi / lt；
+; -prof 时置 -1，让这两条也回到 op_table 去计数。
+; 为什么放内存而不是立即数：「内联谁」应该是可运行期改的决策，
+; 而不是每次改都要重汇编。
+g_inl_op1       dq OP_ADDI
+g_inl_op2       dq OP_LT
+
 op_table:
         dq      h_nop
         dq      h_ldi

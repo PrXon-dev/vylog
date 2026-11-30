@@ -882,7 +882,13 @@ v_cmdline:
         ; rsi 指向 '-'，所以第 2 个字母在 rsi+2
         cmp     al, 'p'
         jne     .ntest
-        mov     al, byte [rsi+2]
+        ; -prof 与 -patch 都以 p 开头：第 4 个字符才是分界点
+        ; （-prof 后面是 'f'，-patch 后面是 'a'）。
+        cmp     byte [rsi+4], 'f'
+        jne     .npf
+        mov     qword [g_prof_on], 1
+        jmp     .skiparg
+.npf:  mov     al, byte [rsi+2]
         cmp     al, 'o'                ; -ponly：只用 P 核
         je      .ponly
         jmp     .patch
@@ -907,6 +913,10 @@ v_cmdline:
         je      .nobounds              ; -nob <file>
         jmp     .nocomp
 .nx3:
+        ; -noinl：关掉分派点的两条内联，只留线性跳转。
+        ; 专用于 A/B：回答「内联到底值不值」。
+        cmp     al, 'i'
+        je      .noinl
         ; -nocount 与 -nocomp 都以 "-noc" 开头，第 6 个字符才是区分点
         ; （'u' = -nocount，'m' = -nocomp）；只看第 4 个字符会让 -nocomp 永远失效。
         cmp     al, 'c'
@@ -946,6 +956,9 @@ v_cmdline:
         je      .padarg
         cmp     al, 'e'                ; -seg：打印段表
         je      .segreport
+.noinl: mov    qword [g_inl_op1], -1
+        mov     qword [g_inl_op2], -1
+        jmp     .skiparg
 .nobounds: mov qword [g_nobounds], 1
         
         jmp     .skiparg
