@@ -846,7 +846,16 @@ v_jit_hasloop:
         cmp     rdx, OP_JZ
         je      .cond
         cmp     rdx, OP_JNZ
-        jne     .nx
+        je      .cond
+        ; par for 的体尾 PAREND 把 NEXT 指回体首，这就是一段热循环。
+        ; 不认它的话 par for 区间永远编不出内核，worker 只好走解释器。
+        cmp     rdx, OP_PAREND
+        je      .ploop
+        jmp     .nx
+.ploop: mov     rdx, [rax+C_NEXT]
+        cmp     rdx, rcx
+        jbe     .yes
+        jmp     .nx
 .cond:  mov     rdx, [rax+C_TTRUE]
         cmp     rdx, rcx
         jbe     .yes
@@ -2169,6 +2178,12 @@ v_jit_compile:
         je      .c_modi
         cmp     rax, OP_JMPI
         je      .c_jmpi
+        cmp     rax, OP_SHRI
+        je      .c_shri
+        cmp     rax, OP_SHR
+        je      .c_shr
+        cmp     rax, OP_ANDI
+        je      .c_andi
         ; sys talks to the OS: not inlinable, hand it to the interpreter
         cmp     rax, OP_SYS
         je      .why2
@@ -2181,6 +2196,10 @@ v_jit_compile:
         ; emit / patch 不进内核：它们会重写表本身，而区间内的跳转在编译期
         ; 已经解析成 rel32，改一个字段就可能让整段机器码失效。这类程序
         ; （diff2 那种自演化内核）继续走解释器，收益留给普通热循环。
+        cmp     rax, OP_PARFOR
+        je      .c_parfor
+        cmp     rax, OP_PAREND
+        je      .c_parend
         jmp     .why2
 
 ;----------------- 落到下一格 / 跳转
@@ -3609,15 +3628,23 @@ v_jit_compile:
         call    je_b
         mov     r8d, 0x00
         call    je_b
-        mov     r8d, 0x48               ; cqo
+        ; 解释器 h_div/h_mod 用的是 `xor edx,edx; div`（无符号）。JIT
+        ; 这里原来写 `cqo; idiv`，于是一个程序在解释器里跑出无符号商、
+        ; 一旦热到 tier-up 就变成有符号商——同一个表达式在同一个循环的
+        ; 第 1000 轮前后给出两个值（实测 s/8192：2155043438118388 变成
+        ; -96756375566859）。这不是「两种模式各有权衡」，是同一个操作码
+        ; 的两条路径语义不一致，必须对齐到无符号。
+        ;   xor edx, edx   (31 D2)
+        ;   div rcx        (48 F7 F1)
+        mov     r8d, 0x31
         call    je_b
-        mov     r8d, 0x99
+        mov     r8d, 0xD2
         call    je_b
-        mov     r8d, 0x48               ; idiv rcx
+        mov     r8d, 0x48               ; div rcx
         call    je_b
         mov     r8d, 0xF7
         call    je_b
-        mov     r8d, 0xF9
+        mov     r8d, 0xF1
         call    je_b
         ; 结果：div 在 rax，mod 在 rdx
         mov     rcx, [r14+C_A]
@@ -3644,6 +3671,81 @@ v_jit_compile:
 ; 逆元只在小被除数下严格精确：误差项 A*e/(d*2^64) 在 A<2^31、d<2^31
 ; 时上界 2^-33，远小于一个商单位。所以 A 与 d 都 < 2^31 走快速路径，
 ; 其余退回 idiv。实际负载里慢路径从不执行。
+;---------------- shr A, imm : A = A >> imm  (unsigned)
+; The compiler folds A/2^k into this cell; JIT used to .why2 on it,
+; which sent every program containing a division back to the interpreter.
+.c_shri:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     r8d, 0x48               ; shr rax, imm8
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, dword [r14+C_B]
+        and     r8d, 63
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot                ; mov A, rax
+        jmp     .plain
+
+;---------------- shr A, B : A = A >> B
+.c_shr:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     rcx, [r14+C_B]
+        xor     r9, r9
+        call    jx_gslot                ; mov rcx, B
+        mov     r8d, 0x48               ; shr rax, cl
+        call    je_b
+        mov     r8d, 0xD3
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
+;---------------- andi A, imm : A = A & imm
+.c_andi:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     r11, [r14+C_B]
+        mov     rdx, r11
+        shr     rdx, 32
+        jnz     .c_andi_w
+        mov     r8d, 0x48               ; and rax, imm32
+        call    je_b
+        mov     r8d, 0x25
+        call    je_b
+        mov     r8d, r11d
+        call    je_d
+        jmp     .c_andi_s
+.c_andi_w:
+        mov     r8d, 0x48               ; mov rcx, imm64
+        call    je_b
+        mov     r8d, 0xB9
+        call    je_b
+        mov     rdx, r11
+        call    je_q
+        mov     r8d, 0x48               ; and rax, rcx
+        call    je_b
+        mov     r8d, 0x21
+        call    je_b
+        mov     r8d, 0xC8
+        call    je_b
+.c_andi_s:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
 .c_modi:
         mov     rcx, [r14+C_B]
         test    rcx, rcx
@@ -4030,15 +4132,23 @@ v_jit_compile:
         mov     rcx, [r14+C_A]
         xor     r9, r9
         call    jx_gslot
-        mov     r8d, 0x48               ; cqo
+        ; 解释器 h_div/h_mod 用的是 `xor edx,edx; div`（无符号）。JIT
+        ; 这里原来写 `cqo; idiv`，于是一个程序在解释器里跑出无符号商、
+        ; 一旦热到 tier-up 就变成有符号商——同一个表达式在同一个循环的
+        ; 第 1000 轮前后给出两个值（实测 s/8192：2155043438118388 变成
+        ; -96756375566859）。这不是「两种模式各有权衡」，是同一个操作码
+        ; 的两条路径语义不一致，必须对齐到无符号。
+        ;   xor edx, edx   (31 D2)
+        ;   div rcx        (48 F7 F1)
+        mov     r8d, 0x31
         call    je_b
-        mov     r8d, 0x99
+        mov     r8d, 0xD2
         call    je_b
-        mov     r8d, 0x48               ; idiv rcx
+        mov     r8d, 0x48               ; div rcx
         call    je_b
         mov     r8d, 0xF7
         call    je_b
-        mov     r8d, 0xF9
+        mov     r8d, 0xF1
         call    je_b
         mov     rcx, [r14+C_A]
         mov     r9, 2                   ; rdx（余数）
@@ -4308,6 +4418,89 @@ v_jit_compile:
         mov     rcx, JIT_SENT
         call    jx_flush
         call    je_jmp
+
+;----------------- parfor A, n -> body, exit
+;
+;  这一格**不能**编进内核。它是调度点：真正的工作是「切块 + 开 worker」，
+;  而那件事在 h_parfor 里，要碰线程池、要写 ctx,机器码里做不到。
+;
+;  第一版把它编成一条 jmp body，结果主路径的整表内核直接把单线程当成
+;  一个 worker 跑进循环体，PAREND 去 dec S_PFN（主线程槽里是 0）→ 变成
+;  -1 → 永远非零 → 死循环。整表编不了，就退回解释器，让 h_parfor 干活；
+;  它自己会另编一段只含 [体首, PAREND] 的内核给 worker 用。
+.c_parfor:
+        jmp     .why2
+
+;----------------- parend A, step ; NEXT=body, TTRUE=exit
+;  i += step ; 剩余轮数-- ; 非零回体首，为零落循环之后。
+;
+;  轮数存在槽区的 S_PFN 里，不走 ctx：内核契约只给了 rcx(槽)/rdx(出)/r8(内存)，
+;  ctx 指针根本进不来。放在槽区是唯一能让 worker 一次调用跑完整块的办法。
+.c_parend:
+        mov     r9, [r14+C_A]
+        mov     [g_jit_sa], r9          ; 槽
+        mov     rdx, [r14+C_B]
+        mov     [g_jit_sb], rdx         ; 步长
+        ; 步长先装进 rcx（mov rcx, imm64），再 add 到槽上。
+        ; 不直接发 add Rt, imm32 是因为步长可能超出 imm32。
+        mov     rdx, [g_jit_sb]
+        call    jx_imm64_rcx
+        mov     rcx, [g_jit_sa]
+        call    jx_opnd
+        test    rax, rax
+        jz      .pe_mem
+        mov     r11, rdx                ; rm = 槽寄存器
+        mov     r9, 1                   ; reg = rcx（步长）
+        mov     r10b, 0x01              ; add Rt, rcx
+        call    jx_rr
+        jmp     .pe_cnt
+.pe_mem:
+        mov     ecx, edx
+        mov     r9, 1
+        mov     r10b, 0x01              ; add [rdi+disp], rcx
+        call    jx_rm
+
+.pe_cnt:
+        ; dec qword [rdi+S_PFN*8]：REX.W + FF /1 + modrm + disp32
+        ; modrm = 10 001 111 = 0x8F：mod=10(disp32) reg=001(/1 dec) rm=111(rdi)
+        ;
+        ; 这条指令有个前提：S_PFN 必须是正的。主线程的整表内核里它也
+        ; 会被编进来（见 .c_parfor 的注释），所以 h_parfor 在调内核之前
+        ; 一定先把轮数写进去；为零时这里会减成 -1 变成无限循环。
+        mov     r8d, 0x48
+        call    je_b
+        mov     r8d, 0xFF
+        call    je_b
+        mov     r8d, 0x8F
+        call    je_b
+        mov     r8d, S_PFN*8
+        call    je_d
+
+        ; 回边是这段代码唯一的循环，步数必须先结掉
+        call    jx_flush
+        mov     rcx, [r14+C_NEXT]
+        call    jx_inrange
+        test    rax, rax
+        jz      .pe_out
+        ; jnz rel32 -> 体首
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0x85
+        call    je_b
+        mov     rcx, [r14+C_NEXT]
+        push    rcx
+        mov     rax, [g_jit_cur]
+        sub     rax, [g_jit_base]
+        mov     rcx, rax
+        pop     rdx
+        call    je_fixadd
+        xor     r8d, r8d
+        call    je_d
+.pe_out:
+        mov     rcx, [r14+C_TTRUE]
+        call    jx_uncond_to
+        inc     r13
+        jmp     .cell
 
 ;=====================================================================
 ;  尾声
@@ -4699,6 +4892,12 @@ v_jit_dce:
         cmp     qword [g_jit_ccop], OP_EMIT
         je      .kill
         cmp     qword [g_jit_ccop], OP_PATCH
+        je      .kill
+        ; par for：PARFOR 的 B 是上界槽而不是立即数，PAREND 的 B 是步长；
+        ; 两者的控制流都不走普通 next 链，一律当成边界，候选全灭。
+        cmp     qword [g_jit_ccop], OP_PARFOR
+        je      .kill
+        cmp     qword [g_jit_ccop], OP_PAREND
         jne     .ntg
 .kill:  call    .kill_all
         jmp     .dnext
@@ -5139,7 +5338,17 @@ v_jit_mark:
         cmp     rax, OP_JNZ
         je      .mj2
         cmp     rax, OP_LT
+        je      .mj2
+        ; par for：体首和循环之后都是落点；PAREND 的回边目标和退出目标同理。
+        cmp     rax, OP_PARFOR
+        je      .mj2
+        cmp     rax, OP_PAREND
         jne     .msn
+        mov     rcx, [r14+C_NEXT]
+        call    .set
+        mov     rcx, [r14+C_TTRUE]
+        call    .set
+        jmp     .msn
 .mj2:   mov     rcx, [r14+C_TTRUE]
         call    .set
         mov     rcx, [r14+C_TFALSE]

@@ -14,6 +14,7 @@ S_HALT   = NSLOT+2          ; halt flag
 S_HALTAT = NSLOT+3          ; cell that halted
 S_OUT    = NSLOT+4          ; output cursor
 S_JTGT   = NSLOT+5          ; jmpi 退出解释器时交出的目标格号
+S_PFN    = NSLOT+6          ; par for：本 worker 还剩几轮（JIT 内核读它收工）
 
 h_nop:
         ; 「真 nop」和「生成区里还没写过的空格」都是 op==0，区别只在位置：
@@ -166,6 +167,35 @@ h_div:
         jmp     v_dispatch
 .zero:  mov     rdx, [rdi+C_A]
         mov     qword [rbx+rdx*8], 0
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 无符号右移：A = A >> B（B 是移位量槽；移位量按 x86 语义取低 6 位）
+h_shr:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        mov     rcx, [rbx+rdx*8]
+        mov     r8, [rbx+rax*8]
+        shr     r8, cl
+        mov     [rbx+rax*8], r8
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 无符号右移立即数：A = A >> imm
+h_shri:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        mov     r8, [rbx+rax*8]
+        shr     r8, cl
+        mov     [rbx+rax*8], r8
+        lea     rax, [r15+1]
+        inc     r14
+        jmp     v_dispatch
+; 与立即数：A = A & imm
+h_andi:
+        mov     rax, [rdi+C_A]
+        mov     rcx, [rdi+C_B]
+        and     [rbx+rax*8], rcx
         lea     rax, [r15+1]
         inc     r14
         jmp     v_dispatch

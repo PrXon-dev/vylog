@@ -93,7 +93,8 @@ E_SEGDEP    = 23
 E_SEGMISMATCH = 24
 E_THEN      = 25
 E_GOTO      = 26
-E_MAX       = 26
+E_PFVAR     = 27            ; par for loop variable must be a register variable
+E_MAX       = 27
 
 ;---------------------------------------------------------------------
 ;  词法
@@ -652,7 +653,69 @@ hl_expr:
         call    hl_tfree
         jmp     .l
 .rollback:
+        ; ---- strength reduction: dst / K  and  dst % K with K = 2^k ----
+        ; `/` and `%` are unsigned (TUTORIAL), so 2^k is a shift / mask.
+        ; Without this every `s/4096` costs a div (30+ cycles). Note this
+        ; must live here, in hl_expr's binary path: hl_term never sees the
+        ; operator because hl_expr consumes it first.
         mov     rsi, r14
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .gt
+        cmp     al, '9'
+        ja      .gt
+        mov     rbx, rsi
+        call    hl_num                  ; rbx keeps the start, rax = K
+        mov     r14, rax                ; K
+        call    hl_sp                   ; 只跳空格，理由同 hl_term
+        ; K must be followed by an expression boundary, else fall back
+        movzx   ecx, byte [rsi]
+        cmp     cl, 13
+        je      .sr_bnd
+        cmp     cl, 10
+        je      .sr_bnd
+        cmp     cl, ')'
+        je      .sr_bnd
+        cmp     cl, '}'
+        je      .sr_bnd
+        cmp     cl, 0
+        je      .sr_bnd
+        cmp     cl, '+'
+        je      .sr_bnd
+        cmp     cl, '-'
+        je      .sr_bnd
+        jmp     .sr_no
+.sr_bnd:
+        cmp     r14, 2
+        jb      .sr_no
+        mov     rdx, 0x4000000000000000
+        cmp     r14, rdx
+        ja      .sr_no
+        mov     rdx, r14
+        dec     rdx
+        test    rdx, r14                ; power of two?
+        jnz     .sr_no
+        xor     ecx, ecx
+        mov     rdx, r14
+.sr_l:  shr     rdx, 1
+        jz      .sr_d
+        inc     ecx
+        jmp     .sr_l
+.sr_d:  cmp     r13b, '%'
+        je      .sr_and
+        mov     r9, rcx
+        mov     r8, r12
+        mov     rcx, OP_SHRI
+        call    hl_emit
+        jmp     .l
+.sr_and:
+        mov     r9, r14
+        dec     r9
+        mov     r8, r12
+        mov     rcx, OP_ANDI
+        call    hl_emit
+        jmp     .l
+.sr_no: mov     rsi, rbx
 .gt:    call    hl_talloc
         mov     rbx, rax
         mov     rdi, rbx
@@ -845,8 +908,9 @@ hl_term:
         call    hl_emit
         call    hl_ws
         jmp     .l
-.gen:   ; 右边是立即数？ '*' -> muli，'%' -> modi，各一格
-        mov     qword [rsp+0x18], OP_MULI
+.gen:   ; 右边是立即数？ 先试 2^k 强度削减，再退 muli/modi
+        jmp     .strength_check
+.geni:  mov     qword [rsp+0x18], OP_MULI
         cmp     r13, OP_MUL
         je      .timm
         mov     qword [rsp+0x18], OP_MODI
@@ -902,6 +966,82 @@ hl_term:
         call    hl_emit
         call    hl_ws
         jmp     .l
+.strength_check:
+        ; ---- 强度削减：A / 2^k 与 A % 2^k ----
+        ; 语言规定 `/` 与 `%` 是无符号的（TUTORIAL「/ 和 % 是无符号的」），
+        ; 所以对 2 的幂就是移位与掩码。不折的话每个 `s/4096` 要发一条
+        ; div（30+ 周期）；chase 的 Fisher-Yates 内层一轮两次除法。
+        ; C 编译器三十年前就在做这件事。
+        ; 只处理 2..2^62：右移位数落在 1..62，2^63 交给通用路径。
+        cmp     r13, OP_MUL
+        je      .geni
+        mov     rbx, rsi                ; 记住项首：失败时原样退回
+        movzx   eax, byte [rsi]
+        cmp     al, '0'
+        jb      .strength_no
+        cmp     al, '9'
+        ja      .strength_no
+        call    hl_num                  ; rsi 前进到数字之后；rax = 值
+        cmp     rax, 2
+        jb      .strength_no
+        mov     rdx, 0x4000000000000000
+        cmp     rax, rdx
+        ja      .strength_no
+        mov     rdx, rax
+        dec     rdx
+        test    rdx, rax                ; 2 的幂？K-1 与 K 无交集
+        jnz     .strength_no
+        mov     [rsp+0x10], rax         ; 保下 K，下面边界复查会前进 rsi
+        ; 数字后面必须就是语句/表达式边界，否则 `s/4*x` 这类不能折
+        mov     rsi, rbx
+        call    hl_num
+        call    hl_sp                 ; 只跳空格：hl_ws 会把换行也吞掉，
+                                      ; 边界复查就跑到下一行去了（恒退回 div）
+        movzx   ecx, byte [rsi]
+        cmp     cl, 13
+        je      .strength_ok
+        cmp     cl, 10
+        je      .strength_ok
+        cmp     cl, ')'
+        je      .strength_ok
+        cmp     cl, '}'
+        je      .strength_ok
+        cmp     cl, 0
+        je      .strength_ok
+        cmp     cl, '+'
+        je      .strength_ok
+        cmp     cl, '-'
+        je      .strength_ok
+        jmp     .strength_no
+.strength_ok:
+        ; log2(K)。K 必须从 [rsp+0x10] 取：hl_ws 会把 rax 覆盖成当前字符。
+        xor     ecx, ecx
+        mov     rdx, [rsp+0x10]
+.sh_l:  shr     rdx, 1
+        jz      .sh_d
+        inc     ecx
+        jmp     .sh_l
+.sh_d:  cmp     r13, OP_MOD
+        je      .strength_and
+        mov     r9, rcx
+        mov     r8, r12
+        mov     rcx, OP_SHRI
+        call    hl_emit
+        jmp     .l
+.strength_and:
+        mov     r9, [rsp+0x10]
+        dec     r9
+        mov     r8, r12
+        mov     rcx, OP_ANDI
+        call    hl_emit
+        jmp     .l
+.strength_no:
+        mov     rsi, rbx
+.genf:
+        ; 通用生成：ldi K + mul/div。C_B 已经被 hl_num 前进过，
+        ; 这里必须回到数字开头，否则 hl_atom 会从空格开始。
+        mov     rsi, rbx
+        jmp     .genfull
 .genfull:
         call    hl_talloc
         mov     rbx, rax
@@ -3063,6 +3203,12 @@ hl_stmt:
 
         mov     rcx, r12
         mov     rdx, r13
+        lea     r8, [kw_par]
+        call    hl_kw
+        test    rax, rax
+        jnz     .par
+        mov     rcx, r12
+        mov     rdx, r13
         lea     r8, [kw_var]
         call    hl_kw
         test    rax, rax
@@ -3499,6 +3645,197 @@ hl_stmt:
         mov     rdx, [g_hl_n]
         call    hl_bind
         call    hl_leave
+        jmp     .out
+
+
+
+
+;--------------------------- par for -------------------------------
+;  par for i < n { ... } [step k]
+;
+;  编成：
+;     cell p   : LDI    i, 0
+;     cell p+1 : PARFOR i, n -> body, exit
+;     cell p+2 : (exit = 循环之后)
+;     body..   : ...体...
+;     cell e   : PAREND  i, step ; NEXT = body ; TTRUE = exit
+;
+;  主线程走到 PARFOR 就把整个循环交给线程池，然后直接落在 exit。
+;  每个 worker 从 body 跑，靠 PAREND 的轮计数收工，收工后接着领下一块。
+;
+;  「轮」的定义是「体 + PAREND」这一整段，所以 worker 永远停在轮边界，
+;  不会停在体中间——这比按格数切预算精确，因为体里若有 if，
+;  每轮格数并不固定。
+;-------------------------------------------------------------------
+.par:   call    hl_ws
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     r13, rdx
+        mov     r12, rax
+        lea     r8, [kw_for]
+        mov     rcx, r12
+        mov     rdx, r13
+        call    hl_kw
+        test    rax, rax
+        jz      .parwant
+
+        ; ---- 循环变量 ----
+        call    hl_ws
+        call    hl_ident
+        test    rdx, rdx
+        jz      .badexpr
+        mov     [g_hl_tname], rax
+        mov     [g_hl_tlen], rdx
+        mov     rcx, rax
+        call    hl_symfind
+        test    rax, rax
+        jz      .parundef
+        mov     rbx, rax
+        cmp     qword [rbx+HL_KIND], KIND_REG
+        je      .parvok
+        cmp     qword [rbx+HL_KIND], KIND_SCALAR
+        jne     .parbadvar
+.parvok: mov     r13, [rbx+HL_ADDR]      ; 循环变量槽号
+
+        call    hl_ws
+        cmp     byte [rsi], '<'
+        jne     .parbadcond
+        inc     rsi
+
+        ; ---- 上界 → 一个临时槽 ----
+        call    hl_talloc
+        mov     r15, rax
+        mov     rdi, r15
+        call    hl_expr
+        cmp     qword [g_hl_err], 0
+        jne     .out
+
+        call    hl_enter
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     r14, [g_hl_lsp]
+
+        ; ---- LDI i, 0 ----
+        mov     rcx, OP_LDI
+        mov     r8, r13
+        xor     r9d, r9d
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+
+        ; ---- 两个标签 ----
+        call    hl_newlabel
+        mov     [r14+LS_BT], rax         ; 体入口
+        call    hl_newlabel
+        mov     [r14+LS_BF], rax         ; 循环之后
+        mov     [r14+LS_BRK], rax        ; break 也落这里
+
+        ; ---- PARFOR 格 ----
+        mov     rcx, OP_PARFOR
+        mov     r8, r13
+        mov     r9, r15
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     r12, rax                 ; PARFOR 格指针，AUX 待填
+        mov     rcx, r12
+        add     rcx, C_TTRUE
+        xor     edx, edx
+        mov     r8, [r14+LS_BT]
+        call    hl_fixup
+        mov     rcx, r12
+        add     rcx, C_TFALSE
+        xor     edx, edx
+        mov     r8, [r14+LS_BF]
+        call    hl_fixup
+
+        ; ---- 可选 step k ----
+        call    hl_ws
+        mov     qword [g_hl_pf_k], 1
+        cmp     byte [rsi], 's'
+        jne     .parnok
+        cmp     byte [rsi+1], 't'
+        jne     .parnok
+        cmp     byte [rsi+2], 'e'
+        jne     .parnok
+        cmp     byte [rsi+3], 'p'
+        jne     .parnok
+        add     rsi, 4
+        call    hl_ws
+        call    hl_num
+        test    rax, rax
+        jz      .parbadcond
+        mov     [g_hl_pf_k], rax
+.parnok: mov     rax, [g_hl_pf_k]
+        mov     [r12+C_AUX], rax
+
+        ; ---- 体 ----
+        mov     rcx, [r14+LS_BT]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+        mov     rcx, [r14+LS_BRK]
+        mov     [g_hl_lbrk], rcx
+        mov     qword [g_hl_lcnt], -1    ; continue 不适用于 par for
+
+        call    hl_ws
+        cmp     byte [rsi], '{'
+        jne     .parbrace
+        inc     rsi
+        mov     rax, [g_hl_n]
+        mov     [r14+LS_TOP], rax        ; 体起始格号
+        call    hl_block
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        mov     r14, [g_hl_lsp]
+
+        ; ---- PAREND ----
+        mov     rcx, OP_PAREND
+        mov     r8, r13
+        mov     r9, [g_hl_pf_k]
+        call    hl_emit
+        test    rax, rax
+        jz      .out
+        mov     r12, rax
+        ; NEXT = 体首。LS_BT 在体开始时已经绑定到体首格，
+        ; 这里只挂 fixup，不要再 bind 一次——rebind 会把它改成当前格号。
+        mov     rcx, r12
+        add     rcx, C_NEXT
+        xor     edx, edx
+        mov     r8, [r14+LS_BT]
+        call    hl_fixup
+        mov     rcx, r12
+        add     rcx, C_TTRUE
+        xor     edx, edx
+        mov     r8, [r14+LS_BF]
+        call    hl_fixup
+        ; 记下 PAREND 的格号：JIT 要编 [体起始, PAREND] 这一段
+        mov     rax, [g_hl_n]
+        dec     rax
+        mov     [g_hl_parend], rax
+        ; 出口 = PAREND 的下一格
+        mov     rcx, [r14+LS_BF]
+        mov     rdx, [g_hl_n]
+        call    hl_bind
+
+        call    hl_tfree                   ; 归还上界临时槽
+        call    hl_leave
+        jmp     .out
+
+.parwant: mov    eax, E_EXPR
+        call    hl_err
+        jmp     .out
+.parbrace: mov  eax, E_LBRACE
+        call    hl_err
+        jmp     .out
+.parundef: mov   eax, E_UNDEF
+        call    hl_err
+        jmp     .out
+.parbadvar: mov  eax, E_PFVAR
+        call    hl_err
+        jmp     .out
+.parbadcond: mov eax, E_COND
+        call    hl_err
         jmp     .out
 
 ; else 只在 if 的块尾被消费。走到语句分派说明它前面没有 if。
@@ -4689,6 +5026,7 @@ kw_fsaxpy db 'fsaxpy',0
 kw_fscalev db 'fscalev',0
 kw_fmaddv db 'fmaddv',0
 kw_gsumv  db 'gsumv',0
+kw_par    db 'par',0
 
 ;---------------------------------------------------------------------
 ;  编译错误报告：行号 + 源码行 + 插入符 + 原因
@@ -5186,6 +5524,7 @@ v_phase_hl:
 
         ; ---- GPU core counters ----
         call    v_gpu_report
+        call    v_pf_report
         ; ---- opcode 热度表 ----
         cmp     qword [g_prof_on], 0
         je      .noprof2

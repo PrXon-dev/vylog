@@ -1,0 +1,75 @@
+;---------------- shr A, imm : A = A >> imm  (unsigned)
+; The compiler folds A/2^k into this cell; JIT used to .why2 on it,
+; which sent every program containing a division back to the interpreter.
+.c_shri:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     r8d, 0x48               ; shr rax, imm8
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, dword [r14+C_B]
+        and     r8d, 63
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot                ; mov A, rax
+        jmp     .plain
+
+;---------------- shr A, B : A = A >> B
+.c_shr:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     rcx, [r14+C_B]
+        xor     r9, r9
+        call    jx_gslot                ; mov rcx, B
+        mov     r8d, 0x48               ; shr rax, cl
+        call    je_b
+        mov     r8d, 0xD3
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+
+;---------------- andi A, imm : A = A & imm
+.c_andi:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_gslot                ; mov rax, A
+        mov     r11, [r14+C_B]
+        mov     rdx, r11
+        shr     rdx, 32
+        jnz     .c_andi_w
+        mov     r8d, 0x48               ; and rax, imm32
+        call    je_b
+        mov     r8d, 0x25
+        call    je_b
+        mov     r8d, r11d
+        call    je_d
+        jmp     .c_andi_s
+.c_andi_w:
+        mov     r8d, 0x48               ; mov rcx, imm64
+        call    je_b
+        mov     r8d, 0xB9
+        call    je_b
+        mov     rdx, r11
+        call    je_q
+        mov     r8d, 0x48               ; and rax, rcx
+        call    je_b
+        mov     r8d, 0x21
+        call    je_b
+        mov     r8d, 0xC8
+        call    je_b
+.c_andi_s:
+        mov     rcx, [r14+C_A]
+        xor     r9, r9
+        call    jx_sslot
+        jmp     .plain
+

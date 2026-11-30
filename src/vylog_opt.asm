@@ -193,6 +193,20 @@ hl_opt:
         je      .rst
         cmp     rax, OP_JNZ
         je      .rst
+        cmp     rax, OP_PARFOR
+        jne     .rn0
+        mov     rcx, [r14+C_TTRUE]
+        call    hl_opt_lookup
+        mov     [r14+C_TTRUE], rax
+        mov     rcx, [r14+C_TFALSE]
+        call    hl_opt_lookup
+        mov     [r14+C_TFALSE], rax
+        jmp     .rnx
+.rn0:   cmp     rax, OP_PAREND
+        jne     .rnx
+        mov     rcx, [r14+C_TTRUE]
+        call    hl_opt_lookup
+        mov     [r14+C_TTRUE], rax
         jmp     .rnx
 .rst:   mov     rcx, [r14+C_TTRUE]
         call    hl_opt_lookup

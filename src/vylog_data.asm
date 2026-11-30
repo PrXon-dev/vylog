@@ -82,6 +82,13 @@ op_table:
 ; 60..61
         dq      h_flt
         dq      h_flti
+; 62..63 并行
+        dq      h_parfor
+        dq      h_parend
+; 64..66 强度削减
+        dq      h_shr
+        dq      h_shri
+        dq      h_andi
 
 g_state         dq 128 dup(?)
 g_fdig          rb 96            ; v_fmt_f64: 17 digits + exponent scratch

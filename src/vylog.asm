@@ -47,7 +47,10 @@ C_TFALSE   = 48
 C_AUX       = 56
 
 NSLOT       = 16            ; r0..r15, all visible to the program
-NSYS        = 6             ; runtime-private slots, carved off past the user's own
+NSYS        = 7             ; runtime-private slots, carved off past the user's own
+                            ; 6 个是老系统槽，第 7 个（S_PFN）给 par for 的
+                            ; JIT 内核记「本块还剩几轮」——内核契约只传了
+                            ; rcx/rdx/r8，拿不到 ctx 指针，只能借槽区传。
 MAX_CELLS   = 1 SHL 14
 MAX_LABELS  = 512
 MAX_OUTS    = 1 SHL 18
@@ -57,11 +60,12 @@ MAX_SRC     = 1 SHL 20
 MAX_STEPS   = 1 SHL 24
 MAX_HIST    = 1 SHL 20      ; per-thread; 16 MB each, 8 threads = 128 MB
 MAX_CHUNK   = 1 SHL 20
-SCRATCH_W   = 1 SHL 20      ; 1M words (8 MB) of program-visible memory per core.
-                            ; 原来是 64K 字（512 KB），装不下 nsieve 这类
-                            ; 「一百万个 flag」的算法。地址空间按 8 核
-                            ; 整块 reserve，物理页仍按核提交——单核程序
-                            ; 只为自己的 8 MB 付钱。
+SCRATCH_W   = 1 SHL 22      ; 4M words (32 MB) of program-visible memory per core.
+                            ; 沿革：64K 字（512 KB）→ 1M 字（8 MB）→ 4M 字（32 MB）。
+                            ; 1M 字时整块 scratch 只能装一个 1M 元素的数组，
+                            ; GPU 归约连第二个变量都放不下。
+                            ; 地址空间按 8 核整块 reserve（8x32MB，仅保留不提交），
+                            ; 物理页仍按核提交——单核程序只为自己的 32 MB 付钱。
 JX_CSIZE    = 208           ; .jxstate: 80-byte header + 16 slots
 
 OP_NOP      = 0
@@ -153,7 +157,18 @@ OP_FSQRT    = 59            ; A = sqrt(A)
 ; 所以先 setnp 把无序排除掉。
 OP_FLT      = 60            ; A < B  (f64)
 OP_FLTI     = 61            ; A < imm (f64)
-OP_COUNT    = 62
+; ---- 并行（par for）：把一段迭代区间切给所有物理核 ----
+; A = 循环变量槽, B = 上界槽（读出来的值就是迭代次数）
+; TTRUE = 体起始格, TFALSE = 循环之后, AUX = 迭代步长
+OP_PARFOR   = 62
+; 体的最后一格。它做三件事：i += step、迭代计数 -1、按计数决定回体还是退出。
+; A = 循环变量槽, B = 步长, C_NEXT = 体起始格, TTRUE = 循环之后
+OP_PAREND   = 63
+; ---- 强度削减用的两条：A / 2^k -> shr，A % 2^k -> and ----
+OP_SHR      = 64            ; A = A >> B（无符号，B 是移位量寄存器槽）
+OP_SHRI     = 65            ; A = A >> imm
+OP_ANDI     = 66            ; A = A & imm
+OP_COUNT    = 67
 
 GEN_MAX     = 4096          ; 运行期最多能长出多少格（防止把表撑爆）
 JIT_HOT     = 1000          ; 同一 jmpi 目标跳进来多少次后尝试特化那段生成区
@@ -244,7 +259,8 @@ TC_JEND    = 216   ; 待编译区间的起点（循环头）
 TC_RESUME  = 224   ; 恢复解释时的起始格
 TC_RESST   = 232   ; 恢复解释时已走过的步数
 TC_BMEMM   = 240   ; 字节视图掩码 = SCRATCH_W*8-1（u8 数组用）
-TC_SIZE     = 248
+TC_PFN      = 248   ; par for：本 worker 还剩几轮
+TC_SIZE     = 256
 
 ; 标签记录
 L_NAME      = 0
@@ -889,7 +905,19 @@ v_cmdline:
         mov     qword [g_prof_on], 1
         jmp     .skiparg
 .npf:  mov     al, byte [rsi+2]
-        cmp     al, 'o'                ; -ponly：只用 P 核
+        ; -pfw=N：par for 的 worker 数（-p f w），用于核数梯度
+        cmp     al, 'f'
+        jne     .npfo
+        cmp     byte [rsi+3], 'w'
+        je      .pfwarg
+        cmp     byte [rsi+3], 's'
+        je      .npfself
+        cmp     byte [rsi+3], 'd'
+        je      .pfdbg
+        cmp     byte [rsi+3], 'c'
+        je      .pfchunk
+        jmp     .patch
+.npfo:  cmp     al, 'o'                ; -ponly：只用 P 核
         je      .ponly
         jmp     .patch
 .ntest:
@@ -932,6 +960,13 @@ v_cmdline:
         je      .aotarg
         cmp     al, 'f'                ; -fast：显式快速编译（默认）
         je      .fastarg
+        cmp     al, 'g'                ; -gpubench: pure-device throughput probe
+        jne     .ngpu
+        cmp     byte [rsi+2], 'p'
+        jne     .not_s
+        mov     qword [g_gpu_bench], 1
+        jmp     .skiparg
+.ngpu:
         cmp     al, 's'                ; -shared=N / -seg
         jne     .not_s
         ; -seg å -shared é½ä»¥ s å¼å¤´ï¼ç¬¬ 4 ä¸ªå­ç¬¦ææ¯åçç¹
@@ -1013,6 +1048,43 @@ v_cmdline:
         jmp     .skiparg
 .shared: lea    rcx, [rsi+9]           ; 跳过 "-shared="
         call    v_shared_parse
+        jmp     .skiparg
+.pfwarg:
+        ; "-pfw=" 后面跟十进制 worker 数
+        lea     rcx, [rsi+5]
+        xor     eax, eax
+.pwd:   movzx   edx, byte [rcx]
+        sub     edx, '0'
+        cmp     edx, 9
+        ja      .pwdone
+        imul    rax, rax, 10
+        add     rax, rdx
+        inc     rcx
+        jmp     .pwd
+.pwdone: mov    [g_pf_force_n], rax
+        jmp     .skiparg
+.pfdbg:  mov    qword [g_pfdbg], 1
+        jmp     .skiparg
+.pfchunk: ; -pfchunk=K
+        lea     rcx, [rsi+9]
+        xor     eax, eax
+.pckd:  movzx   edx, byte [rcx]
+        sub     edx, '0'
+        cmp     edx, 9
+        ja      .pckdone
+        imul    rax, rax, 10
+        add     rax, rdx
+        inc     rcx
+        jmp     .pckd
+.pckdone: mov    [g_pf_chunkmul], rax
+        jmp     .skiparg
+.npfself: ; -pfself=0：主线程只等不抢块（4 个 P 核各一条流，A/B 用）
+        movzx   eax, byte [rsi+7]
+        cmp     al, '='
+        jne     .skiparg
+        movzx   eax, byte [rsi+8]
+        sub     eax, '0'
+        mov     [g_pf_noself], rax
         jmp     .skiparg
 .serarg: mov    qword [g_sh_force_ser], 1
         jmp     .skiparg

@@ -63,6 +63,10 @@ BK_COUNT    = 20
 ; 18 = gsumv: the GPU reduction. Falls back to k_sum64 when the GPU
 ; core cannot come up, so the same cell always produces an answer.
 BK_GSUM     = 18
+; 19 = parfor: the multi-core core. Same cell shape as the AVX2 kernels
+; (a descriptor in scratch), but the work is a *cell range* split across
+; physical cores, not an array.
+BK_PARFOR   = 19    ; retained for compatibility; OP_PARFOR is the real one
 
 ;---------------------------------------------------------------------
 ;  h_batch -- the grid side of the batch core
@@ -836,3 +840,4 @@ batch_tab:
         dq      k_fsum, k_fdot, k_faddv, k_fmulv, k_fsaxpy
         dq      k_fscale, k_fmaddv
         dq      k_gsum                  ; 18: BK_GSUM
+        dq      k_sum64                  ; 19: unused (OP_PARFOR replaced it)

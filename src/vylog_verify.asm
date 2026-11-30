@@ -121,6 +121,10 @@ hl_verify:
         je      .sys
         cmp     r13, OP_BATCH
         je      .batch
+        cmp     r13, OP_PARFOR
+        je      .parfor
+        cmp     r13, OP_PAREND
+        je      .parend
         ; ---- f64 ops: same operand shapes as their integer twins ----
         cmp     r13, OP_FADD
         je      .rr
@@ -200,6 +204,33 @@ hl_verify:
         add     rax, 5
         cmp     rax, SCRATCH_W
         jae     .badaddr
+        jmp     .chknext
+
+.parfor: mov    qword [g_vf_kind], VF_SLOT
+        call    vf_slot_a
+        jc      .bad
+        ; B = 上界槽
+        mov     rax, [rbx+C_B]
+        call    vf_slot
+        jc      .bad
+        ; TTRUE / TFALSE 是格号
+        mov     rax, [rbx+C_TTRUE]
+        call    vf_tgt
+        jc      .bad
+        mov     rax, [rbx+C_TFALSE]
+        call    vf_tgt
+        jc      .bad
+        jmp     .chknext
+
+.parend: mov    qword [g_vf_kind], VF_SLOT
+        call    vf_slot_a
+        jc      .bad
+        mov     rax, [rbx+C_NEXT]
+        call    vf_tgt
+        jc      .bad
+        mov     rax, [rbx+C_TTRUE]
+        call    vf_tgt
+        jc      .bad
         jmp     .chknext
 
 .sys:  mov     qword [g_vf_kind], VF_SLOT

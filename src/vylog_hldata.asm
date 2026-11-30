@@ -62,6 +62,8 @@ g_hl_desc       dq 0
 g_hl_desc_a     dq 0
 g_hl_desc_b     dq 0
 g_hl_desc_c     dq 0
+g_hl_pf_k       dq 1            ; par for 的步长
+g_hl_parend     dq 0            ; par for 的 PAREND 格号（JIT 区间上界）
                                 ; opcode，不能跨 hl_expr 当寄存器用。
 g_hl_clbt      dq 0            ; 当前这一格比较的真落点
 g_hl_clbf      dq 0            ; 当前这一格比较的假落点
@@ -139,6 +141,14 @@ g_hl_ls         dq HL_MAXDEPTH*9 dup(?)
 ; 操作码名（转储用）
 s_k_stop  db '  stop reason',0
 s_hotokn db '  native hot runs',0
+s_pfwhy db '  [pf] jit why: ',0
+s_pfk  db '  [pf] kernel: ',0
+s_pf_n  db '  [pf] workers',0
+s_pf_ch db '  [pf] chunks',0
+s_pf_st db '  [pf] iters per chunk',0
+s_pf_w  db '  [pf] wall (us)',0
+s_pf_run db '  [pf] runs',0
+
 op_names:
         dq o_nop, o_ldi, o_mov, o_add, o_addi
         dq o_sub, o_mul, o_jmp, o_jz, o_jnz
@@ -154,6 +164,8 @@ op_names:
         dq o_fadd, o_fsub, o_fmul, o_fdiv, o_faddi, o_fmuli
         dq o_fsubi, o_fdivi, o_ftoi, o_itof, o_fout, o_fouti
         dq o_fneg, o_fsqrt, o_flt, o_flti
+        dq o_parfor, o_parend
+        dq o_shr, o_shri, o_andi
 
 o_nop   db 'nop',0
 o_ldi   db 'ldi',0
@@ -217,6 +229,11 @@ o_fneg  db 'fneg',0
 o_fsqrt db 'fsqrt',0
 o_flt   db 'flt',0
 o_flti  db 'flti',0
+o_parfor db 'parfor',0
+o_parend db 'parend',0
+o_shr   db 'shr',0
+o_shri  db 'shri',0
+o_andi  db 'andi',0
 
 ; 编译错误信息
 hl_msgs:
@@ -225,7 +242,7 @@ hl_msgs:
         dq e_undef, e_notarr, e_notsca, e_jump, e_op
         dq e_depth, e_dup, e_lbldup, e_lblcol, e_sysno
         dq e_segname, e_segfull, e_segopen, e_segdep, e_segmism
-        dq e_then, e_goto
+        dq e_then, e_goto, e_pfvar
 
 e_none   db 'no error',0
 e_cells  db 'too many cells',0
@@ -252,6 +269,7 @@ e_segfull  db 'too many segments (max 32)',0
 e_segopen  db 'malformed segment header: expect <name> or <name requires a, b>',0
 e_segdep   db 'bad segment dependency list',0
 e_then   db "'then' expected after the condition",0
+e_pfvar  db 'par for loop variable must be a register variable (one of the first six vars)',0
 e_goto   db "'goto' needs a label: goto @name",0
 e_segmism  db 'segment close name does not match the open name',0
 

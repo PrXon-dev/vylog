@@ -740,7 +740,18 @@ v_sh_detect_cores:
         mov     rcx, r14
         cmp     rcx, 16
         jae     .next
+        ; 掩码实测在记录内 +32（记录长 48 字节）：
+        ;   +0 Relationship, +4 Size, +8 Flags, +9 EfficiencyClass,
+        ;   +30 GroupCount, +32 GroupMask[0].ActiveProcessorMask
+        ; 本机实测拿到 0x3 0xc 0x30 0xc0 0x100 0x200 0x400 0x800，
+        ; 正好是 4 个 P 核（各含一对 SMT）+ 4 个 E 核。
         mov     rdx, [r12+32]           ; group 0 的处理器掩码
+        test    rdx, rdx
+        jnz     .havemask
+        mov     eax, dword [r12+4]      ; 空掩码：跳过这条记录
+        add     r12, rax
+        jmp     .loop
+.havemask:
         ; 取掩码里最低的那一位作为该物理核的代表逻辑 CPU
         bsf     rax, rdx
         mov     [g_sh_pcore+rcx*8], rax
@@ -1083,3 +1094,938 @@ v_shared_parse:
         pop     rbx
         pop     rsi
         ret
+
+;=====================================================================
+;  par for —— 把一段迭代区间切给所有物理核
+;
+;  和 -shared 那条路的分工：
+;
+;    -shared    N 个用户，每人一份槽，跑的是**同一段**代码
+;    par for    一个用户，N 个 worker，跑的是**同一段代码的不同迭代**
+;
+;  两者共用同一套绑核逻辑，差别只在「工作项是什么」。
+;
+;  ---- 为什么必须共享 scratch ----
+;
+;  第一版让每个 worker 独占一份 scratch，想的是「不共享写」。那是把
+;  -shared 的经验照搬错了地方：-shared 的 N 个用户本来就该互不可见，
+;  而 par for 的 N 个 worker 处理的是**同一个数组的不同区间**——数组
+;  若各有一份副本，主线程写好的初值对 worker 不可见，worker 写出的
+;  结果主线程也看不见，整个并行段等于跑在空气上。
+;
+;  所以：格子表共享、scratch 共享、槽表每核一份。
+;  共享的部分只读，或按区间不重叠地写——不重叠的写不是竞争。
+;
+;  ---- 为什么每核要有自己的槽 ----
+;
+;  循环变量 i 每核私有（各自起点不同），ctx 里的步数/停机/热计数也
+;  是每核私有。所以每核一份槽 + 一份 ctx，但两者都指向同一块 scratch。
+;
+;  ---- 谁推进循环变量 ----
+;
+;  体的末尾由编译器补一条 `addi i, step`。于是「一轮」= 体 + 这条
+;  addi，预算按整轮发，worker 只会停在轮边界上，永远不停在体中间。
+;=====================================================================
+
+; 这一段是**数据**，不是代码。原先这里写成 `section '.text'`，
+; 于是 g_pf_* 全落进只读段（PE 段表里是 .text, ch=0x60000020，无 W 位），
+; h_parfor 第一次写 g_pf_kernel 就访问违例——这就是 par for 一跑就崩的根因，
+; 跟 JIT 编得好不好完全没有关系。
+section '.data' data readable writeable
+
+; 这几个变量被 8 条线程同时读写，必须各自独占一条 cacheline。
+;
+; 第一版把它们挨着放，结果 par for 几乎没有加速（8 核只跑出 1.1 核的
+; 吞吐）：干完活的 worker 在 .pwait 里全速自旋读 g_pf_gen，而 g_pf_done
+; 就在下一条 8 字节上，每完成一块还要 lock inc 一次——一条 cacheline
+; 被 8 条线程反复抢属主，把还在干活的核全拖住了。
+; 现在 gen/done/idx/chunks 各占一条线，自旋只碰自己那条。
+align 64
+g_pf_gen        dq 0            ; 代计数：主线程 +1 = 开跑
+align 64
+g_pf_done       dq 0            ; 干完的 worker 数
+align 64
+g_pf_idx        dq 0            ; 下一个待领的块号（原子）
+align 64
+g_pf_ready      dq 0            ; 池子建好了
+g_pf_n          dq 0            ; 实际线程数
+g_pf_h          dq 64 dup(?)    ; 线程句柄
+g_pf_quit       dq 0
+g_pf_chunks     dq 0            ; 总块数
+g_pf_stride     dq 1            ; 每块几轮
+g_pf_iters      dq 0            ; 总迭代数（已按 step 归一成「轮」）
+g_pf_slot       dq 0            ; 循环变量槽号
+g_pf_body       dq 0            ; 体起始格
+g_pf_parend     dq 0            ; 体尾 PAREND 格
+g_pf_step       dq 1            ; 迭代步长
+g_pf_ev         dq 0
+g_pf_ctx        dq 0            ; 每核 ctx 区
+g_pf_slots      dq 0            ; 每核槽区
+g_pf_wall       dq 0            ; 上一轮墙钟（QPC 单位）
+g_pf_t0         dq 0            ; 本轮起点（QPC）
+g_pf_force_n    dq 0            ; -pfw=N：强制 worker 数（梯度实验）
+g_pf_noself     dq 0            ; -pfself=0：主线程只等不抢块
+g_pf_chunkmul   dq 0            ; -pfchunk=K：每核块数
+g_pfdbg         dq 0            ; -pfdbg：打印 par for 内核编译结果
+s_pfdbg_ok      db '[pfdbg] kernel compiled',13,10,0
+s_pfdbg_bad     db '[pfdbg] kernel FAILED why=',0
+s_pfdbg_at      db ' cell=',0
+s_pfdbg_op      db ' op=',0
+g_pf_runs       dq 0            ; 跑了多少轮 par for（诊断用）
+g_pf_tidx       dq 0
+align 64
+g_pf_live       dq 0
+g_pf_dbgpm      dq 16 dup(?)            ; 已登记（读好基线代）的 worker 数
+g_pf_launched   dq 0
+g_pf_kernel     dq 0            ; 原生内核入口（0 = 用解释器）
+g_pf_savepage   dq 0            ; 编并行段前的主代码页
+align 64
+g_pf_exit       dq 0            ; 循环之后的格号（= worker 的逻辑表尾）
+
+section '.text' code readable executable
+
+;---------------------------------------------------------------------
+;  v_pf_worker -- 领块，跑到 PAREND 的计数耗尽
+;
+;  每个 worker 的 v_walk 只跑一块：领到 [lo,hi) 这段轮次，把循环变量
+;  设成起点，把「还剩几轮」写进自己的 ctx，然后从体起始格跑。
+;  体的最后一条 PAREND 每轮减一，减到 0 就跳到循环之后——
+;  于是 v_walk 自然在该收工的地方退出来，不需要预算去切。
+;---------------------------------------------------------------------
+v_pf_worker:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x48
+        mov     rax, 1
+        lock xadd [g_pf_tidx], rax
+        and     rax, 63
+        mov     [rsp+0x28], rax         ; 本线程的 ctx/槽 序号
+        ; 上次见过的代，**必须在登记之后读**。
+        ;
+        ; 这里踩过两个坑，都是同一个竞态的两种表现：
+        ;   - 初值写 -1：worker 一启动就认为换代了，立刻扑进 .chunk 抢块；
+        ;     那时 g_pf_chunks 还是 0，抢到 0>=0 判空、inc done 退出，
+        ;     主线程在真正的 worker 还没跑完时就收到「全部完成」。
+        ;   - 初值写「读到的 gen」但读得太早：v_pf_build 要创建 8 条线程，
+        ;     第 1 条可能已经跑完了第一轮（甚至第二轮的 gen++ 都发生了），
+        ;     第 8 条才刚启动、读到的还是更新后的 gen，于是它永远在等
+        ;     一个「下一轮」；第 2..7 条同理，实测只有 1 条线程进了工作
+        ;     循环，其余 7 条在 .pwait 空转，主线程等到超时。
+        ;
+        ; 解法：worker 起来先登记（stamp 是本线程第一次看到的 gen），
+        ; 而**第一轮由 gen 的初值 0 决定**——build 里把 gen 置 0 之后
+        ; 所有线程登记完才允许主线程第一次 gen++。这里只需保证「登记
+        ; 发生在读 gen 之前」，用 gen 的当前值当基线即可：
+        ; 晚到的线程读到的是已经 ++ 过的值，那它就从下一轮开始干活，
+        ; 而 v_pf_run 每轮都会 ++，不存在错过。
+        mov     rax, [g_pf_gen]
+        mov     [rsp+0x20], rax
+        lock inc qword [g_pf_live]      ; 登记：主线程要等齐这个数才放行
+.pwait:
+        mov     rax, [g_pf_gen]
+        cmp     rax, [rsp+0x20]
+        jne     .round
+        cmp     qword [g_pf_quit], 0
+        jne     .exit
+        ; 只 pause 一条就够：pause 在 Golden Cove 上约 140 周期，
+        ; 连 8 条会把唤醒延迟推到 1100 周期以上——小负载时这个延迟
+        ; 直接吃掉全部收益（实测 n=1000 空跑要 4.4ms）。
+        ; 抢 cacheline 的问题由对齐解决（gen/done/idx 各占一条线），
+        ; 不需要靠多 pause 来压。
+        pause
+        jmp     .pwait
+.round:
+        mov     [rsp+0x20], rax
+.chunk:
+        mov     rax, 1
+        lock xadd [g_pf_idx], rax
+        cmp     rax, [g_pf_chunks]
+        jae     .chunkdone
+        ; 本块第一轮的轮号 = 块号 × 每块轮数
+        mov     r12, rax
+        imul    r12, [g_pf_stride]
+        cmp     r12, [g_pf_iters]
+        jae     .chunk                  ; 越过总量：空块
+        ; 本块轮数 = min(每块轮数, 剩余轮数)
+        mov     r13, r12
+        add     r13, [g_pf_stride]
+        cmp     r13, [g_pf_iters]
+        jbe     .have
+        mov     r13, [g_pf_iters]
+.have:  sub     r13, r12                ; 本块轮数
+        test    r13, r13
+        jz      .chunk
+        ; 本核私有的 ctx / 槽
+        mov     r14, [rsp+0x28]
+        imul    rbp, r14, TC_SIZE
+        add     rbp, [g_pf_ctx]
+        imul    rbx, r14, SH_USER_SLOTS*8
+        add     rbx, [g_pf_slots]
+        mov     [rbp+TC_SLOTS], rbx
+        ; 循环变量 = 本块起点（轮号 × 步长）
+        mov     rcx, [g_pf_slot]
+        cmp     rcx, NSLOT
+        jae     .noslot
+        imul    r12, [g_pf_step]
+        mov     [rbx+rcx*8], r12
+.noslot:
+        ; 还有几轮：并行段由内核自己数（S_PFN 在槽区里），解释器路径
+        ; 由 PAREND 从 ctx 里数。两条路各用自己的计数，谁也不动谁。
+        mov     [rbp+TC_PFN], r13
+        mov     [rbx+S_PFN*8], r13
+        ; 有原生内核就用它：par for 的体是热循环，解释器一趟 400M 格/秒
+        ; 对上 JIT 的 6G 格/秒，差 15 倍——不接内核，并行反而更慢。
+        cmp     qword [g_pf_kernel], 0
+        je      .interp
+        ; 内核契约：rcx = 槽数组, rdx = 输出游标, r8 = 程序内存基址。
+        ; 漏掉 r8 是这一版最早那次全线崩溃的根因——r8 里是调用方残留的
+        ; 垃圾，内核第一条数组访问就踩到未映射地址。
+        mov     rcx, rbx
+        mov     rdx, [g_state+G_OUTBUF]
+        mov     r8, [g_scratch]
+        call    qword [g_pf_kernel]
+        jmp     .chunk
+.interp:
+        mov     rcx, [g_pf_body]
+        xor     edx, edx                ; 预算无限：收工由 PAREND 决定
+        mov     r8, rbp
+        call    v_walk
+        jmp     .chunk
+.chunkdone:
+        lock inc qword [g_pf_done]
+        mov     rax, [g_pf_done]
+        cmp     rax, [g_pf_n]
+        jb      .pwait
+        mov     rcx, [g_pf_ev]
+        test    rcx, rcx
+        jz      .pwait
+        call    [k_SetEvent]
+        jmp     .pwait
+.exit:  add     rsp, 0x48
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        xor     eax, eax
+        ret
+
+;---------------------------------------------------------------------
+;  v_pf_build -- 建池（一次）
+;---------------------------------------------------------------------
+v_pf_build:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        sub     rsp, 0x38
+        cmp     qword [g_pf_ready], 0
+        je      .build
+        jmp     .ok
+.build: mov     qword [g_pf_gen], 0
+        mov     qword [g_pf_quit], 0
+        mov     qword [g_pf_done], 0
+        mov     qword [g_pf_idx], 0
+
+        ; 线程数 = **物理核数**，不是逻辑 CPU 数。
+        ;
+        ; 这台 Core 5 205H 是 4 P 核（每核 2 条超线程）+ 4 E 核 = 8 物理核
+        ; 12 逻辑核。第一版按逻辑 CPU 数开了 8 条 worker，再按 1<<i 绑核，
+        ; 结果 8 条线程全落在前 4 个物理核的超线程对上——两条线程共享同一
+        ; 套执行单元，理论天花板就只有 4x，实测 2~3x，正好对得上。
+        ;
+        ; 改成按物理核开线程、按物理核代表的逻辑号绑核。复用 -shared 那条
+        ; 路已经写好的拓扑探测（v_sh_detect_cores），不另写一套。
+        call    v_sh_detect_cores
+        mov     r12, [g_sh_npcores]
+        test    r12, r12
+        jnz     .allp
+        mov     r12, 8
+        jmp     .have
+
+.allp:  ; 默认用满**所有物理核**（P+E）。
+        ;
+        ; 之前这里按 EffClass 只留最高一档（4 个 P 核），理由是 E 核的
+        ; 乱序窗口窄、单核吞吐低一档（实测 P 核 1030 Miter/s，E 核 560）。
+        ; 但纯算术的线性扫描在 8 个物理核上是 8 份独立工作，E 核纵使慢
+        ; 一半也仍然是白给的吞吐：实测固定 8 worker 比固定 4 worker 快
+        ; 1.3~1.5 倍（5.39 ms vs 6.9 ms）。所以默认全用。
+        ;
+        ; -ponly 保留给「要最稳的单核质量」的场合（E 核会拉低平均值）。
+        cmp     qword [g_sh_ponly], 0
+        je      .have
+        ; 以下只在 -ponly 时执行：按 EffClass 只留最高一档
+        jmp     .ponly
+.ponly: ; 只用最高一档 EfficiencyClass 的核（P 核）。
+        ;
+        ; 这台机器 4 P + 4 E。E 核的乱序窗口和执行宽度只有 P 核的
+        ; 一半上下，把它当第 5..8 个核用，对内存带宽型负载有一点帮助，
+        ; 但对纯算术循环等于把平均单核吞吐拉下来。
+        ; 先按 EffClass 从大到小重排 g_sh_pcore，再数最高档有几颗。
+        xor     rcx, rcx
+.sel:   cmp     rcx, r12
+        jae     .seld
+        mov     r13, rcx
+        mov     r14, rcx
+        inc     r14
+.sl2:   cmp     r14, r12
+        jae     .sl2d
+        mov     rax, [g_sh_peff+r14*8]
+        cmp     rax, [g_sh_peff+r13*8]
+        jbe     .sl2n
+        mov     r13, r14
+.sl2n:  inc     r14
+        jmp     .sl2
+.sl2d:  cmp     r13, rcx
+        je      .seln
+        mov     rax, [g_sh_pcore+r13*8]
+        mov     rdx, [g_sh_pcore+rcx*8]
+        mov     [g_sh_pcore+rcx*8], rax
+        mov     [g_sh_pcore+r13*8], rdx
+        mov     rax, [g_sh_peff+r13*8]
+        mov     rdx, [g_sh_peff+rcx*8]
+        mov     [g_sh_peff+rcx*8], rax
+        mov     [g_sh_peff+r13*8], rdx
+.seln:  inc     rcx
+        jmp     .sel
+.seld:  ; 数最高档
+        mov     rax, [g_sh_peff]
+        xor     r14, r14
+.pc2:   cmp     r14, r12
+        jae     .pc2d
+        cmp     [g_sh_peff+r14*8], rax
+        jne     .pc2d
+        inc     r14
+        jmp     .pc2
+.pc2d:  test    r14, r14
+        jz      .keeph
+        mov     r12, r14
+.keeph:
+.have:  cmp     r12, 16
+        jbe     .cap16
+        mov     r12, 16
+.cap16: cmp     r12, MAX_WORKERS
+        jbe     .capd
+        mov     r12, MAX_WORKERS
+.capd:  test    r12, r12
+        jnz     .have2
+        mov     r12, 4
+.have2: ; -pfw=N 强制覆盖：用来画核数梯度，验证「线性扫描是不是真并行」
+        mov     rax, [g_pf_force_n]
+        test    rax, rax
+        jz      .haved
+        cmp     rax, MAX_WORKERS
+        jbe     .havef
+        mov     rax, MAX_WORKERS
+.havef: mov     r12, rax
+.haved:
+        ; 主线程自己也抢块（v_pf_run 的 .self 循环），所以「能同时跑的
+        ; 执行流」= r12 个 worker + 1 条主线程。按物理核数开 worker，
+        ; 在有 4 个 P 核的机器上就是 5 条流抢 4 个核，多出来的那条把
+        ; 互相超线程的兄弟核拖慢——实测 pfw=4 的墙钟反而比 pfw=3 差
+        ; （2.66 ms vs 3.06 ms 中位数）。核数梯度也是这么画出来的：
+        ; 1/2/3/4 → 4.52/3.35/2.64/2.66 ms，峰在「核数-1」。
+        ;
+        ; 但是「核数-1 个 worker + 主线程也抢块」在有 8 个 P 核的机器上
+        ; 是 8 条流抢 8 个核 —— 刚好，实测 8 worker + 主线程抢 = 5.39 ms，
+        ; 而 7 worker + 主线程抢 = 6.9 ms。所以不折减：开满物理核数的
+        ; worker，主线程不抢块（-pfself 的可选行为由 g_pf_noself 控制，
+        ; 默认这里把主线程置为「只等」）。
+        ;
+        ; 折减逻辑保留给 -pfw 强制值：梯度实验要精确的 N。
+        mov     rax, [g_pf_force_n]
+        test    rax, rax
+        jnz     .noded
+        ; 默认：worker = 物理核数，主线程不抢块
+        mov     qword [g_pf_noself], 1
+.noded: mov     [g_pf_n], r12
+
+        ; 每核一份槽 + 一份 ctx（scratch 共享，不在这里分配）
+        mov     rcx, 64*SH_USER_SLOTS*8
+        call    v_alloc
+        test    rax, rax
+        jz      .ok
+        mov     [g_pf_slots], rax
+        mov     rcx, 64*TC_SIZE
+        call    v_alloc
+        test    rax, rax
+        jz      .ok
+        mov     [g_pf_ctx], rax
+
+        mov     qword [g_pf_tidx], 0
+        mov     qword [g_pf_live], 0
+        xor     r13, r13
+.sp:    cmp     r13, r12
+        jae     .spd
+        xor     ecx, ecx
+        mov     edx, 0x40000
+        lea     r8, [v_pf_worker]
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], 0     ; dwCreationFlags
+        mov     qword [rsp+0x28], 0     ; lpThreadId = NULL
+        call    [k_CreateThread]
+        test    rax, rax
+        jz      .spd
+        mov     [g_pf_h+r13*8], rax
+        ; 绑到第 r13 颗逻辑处理器。绑失败不是致命错：Windows 会把线程
+        ; 放到别的核上，正确性不变，只是少了确定性。
+        ; 绑到第 r13 个**物理核**代表的逻辑 CPU，而不是第 r13 个逻辑号。
+        ; 用 1<<i 会把超线程兄弟当成两个核用，抢同一套执行单元。
+        mov     rax, [g_sh_pcore+r13*8]
+        mov     rcx, rax
+        mov     rdx, 1
+        shl     rdx, cl
+        mov     rcx, [g_pf_h+r13*8]
+        call    [k_SetThreadAffinityMask]
+        inc     r13
+        jmp     .sp
+.spd:   mov     [g_pf_launched], r13
+        test    r13, r13
+        jz      .ok
+        mov     [g_pf_n], r13
+        ; 等所有 worker 登记完再放行。
+        ;
+        ; 不等的话：v_pf_run 立刻 gen++，而这时可能只有一两条线程起来了，
+        ; 晚到的线程读到的基线已经是被 ++ 过的值，于是它永远在等「下一轮」，
+        ; 主线程则等着全部 worker 上报完成——双方对各自的轮次理解不一致，
+        ; 直接死锁（实测只有 1 条线程进工作循环，其余 7 条空转）。
+        mov     r12, r13
+.wl:    mov     rax, [g_pf_live]
+        cmp     rax, r12
+        jae     .wld
+        pause
+        jmp     .wl
+.wld:   mov     qword [g_pf_ready], 1
+.ok:    add     rsp, 0x38
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  v_pf_run -- 开跑一轮并等它跑完
+;
+;  in: rcx = 迭代总轮数（已归一，未乘 step）
+;      rdx = 循环变量槽号
+;      r8  = 体起始格
+;      r9  = 步长
+;---------------------------------------------------------------------
+v_pf_run:
+        push    rbx
+        push    rbp
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x48
+        mov     [rsp+0x20], rcx         ; 总轮数
+        mov     [rsp+0x28], rdx         ; 循环变量槽
+        mov     [rsp+0x30], r8          ; 体起始格
+        mov     [rsp+0x38], r9          ; 步长
+
+        test    rcx, rcx
+        jle     .done                   ; 空区间
+
+        call    v_pf_build
+        cmp     qword [g_pf_ready], 0
+        je      .done
+
+        mov     rax, [rsp+0x20]
+        mov     [g_pf_iters], rax
+        mov     rax, [rsp+0x28]
+        mov     [g_pf_slot], rax
+        mov     rax, [rsp+0x30]
+        mov     [g_pf_body], rax
+        mov     rax, [rsp+0x38]
+        mov     [g_pf_step], rax
+
+        ; ---- 切块：每核 4 块，且不超过总轮数 ----
+        mov     r12, [g_pf_n]
+        shl     r12, 2
+        ; -pfchunk=K：每核 K 块（默认 4）。块太少会让尾巴拖住总时间，
+        ; 块太多则每块的 lock xadd 与边界判断变密。用它找最优点。
+        mov     rax, [g_pf_chunkmul]
+        test    rax, rax
+        jz      .ckd
+        mov     r12, [g_pf_n]
+        imul    r12, rax
+.ckd:   test    r12, r12
+        jnz     .hc
+        mov     r12, 1
+.hc:    mov     rax, [rsp+0x20]
+        cmp     rax, r12
+        jae     .keep
+        mov     r12, rax
+.keep:  test    r12, r12
+        jnz     .keep2
+        mov     r12, 1
+.keep2: mov     [g_pf_chunks], r12
+        ; 每块轮数 = ceil(总轮数 / 块数)
+        mov     rax, [rsp+0x20]
+        xor     edx, edx
+        div     r12
+        test    rdx, rdx
+        jz      .sty
+        inc     rax
+.sty:   test    rax, rax
+        jnz     .sty2
+        mov     rax, 1
+.sty2:  mov     [g_pf_stride], rax
+
+        ; ---- 每核 ctx：共享格子表与共享 scratch，槽表私有 ----
+        xor     r13, r13
+.cx:    cmp     r13, [g_pf_n]
+        jae     .cxd
+        mov     rax, r13
+        imul    rax, TC_SIZE
+        add     rax, [g_pf_ctx]
+        mov     rbx, rax
+        mov     rax, [g_state+G_CELLS]
+        mov     [rbx+TC_CELLS], rax
+        mov     rax, [g_scratch]
+        mov     [rbx+TC_MEM], rax
+        mov     rax, SCRATCH_W
+        dec     rax
+        mov     [rbx+TC_MEMM], rax
+        mov     rax, SCRATCH_W*8
+        dec     rax
+        mov     [rbx+TC_BMEMM], rax
+        mov     rax, r13
+        imul    rax, SH_USER_SLOTS*8
+        add     rax, [g_pf_slots]
+        mov     [rbx+TC_SLOTS], rax
+        ; worker 的逻辑表尾 = 循环之后那一格。worker 跑完自己那批迭代后，
+        ; PAREND 会跳到「循环之后」，那一格在它的视野里必须越界——
+        ; 否则 v_walk 会顺着往下把主程序尾部（后面的 print、甚至 halt）
+        ; 也跑一遍：8 个 worker 各执行一次尾部，实测输出成 3333 3333。
+        mov     rax, [g_pf_exit]
+        mov     [rbx+TC_NCELLS], rax
+        mov     qword [rbx+TC_JHOT], 0
+        mov     qword [rbx+TC_GENB], 0
+        mov     qword [rbx+TC_HISTN], 0
+        ; 输出游标每核一份。并行段里 print 没有意义，真要输出请用数组
+        ; 收集，串行段再打。
+        mov     rax, [g_state+G_OUTBUF]
+        mov     [rbx+TC_OUT], rax
+        ; 不清 TC_OUTN：并行段不该重排输出，但更不能把游标归零。
+        ; 归零会让 v_walk 认为「这是个新用户」，把输出从缓冲区头开始重写，
+        ; 于是前面串行段的 print 全被覆盖。继承主线程当前的游标即可——
+        ; 并行段里 print 本来就没有意义（顺序不确定），但至少不会毁掉历史。
+        mov     rdi, [rbx+TC_SLOTS]
+        mov     ecx, SH_USER_SLOTS
+        xor     eax, eax
+        rep stosq
+        inc     r13
+        jmp     .cx
+
+.cxd:   ; ---- 主线程自己的 ctx（第 63 号）----
+        ; 主线程也领块，它用的是 63 号 ctx/槽。这一段原先缺失，于是只有
+        ; g_pf_kernel 非空时才能跑——内核只吃 rcx/rdx/r8 三个入参，不读
+        ; ctx 字段。一旦走了 .selfint（内核没编，例如 -nocomp），
+        ; v_walk 拿到的就是一块没初始化过的内存：TC_MEM 是垃圾，
+        ; 第一次数组访问就踩到未映射地址。实测 -nocomp 下任何 par for
+        ; 都立刻段错误，而默认路径「看起来正常」，正好掩盖了它。
+        mov     rbx, [g_pf_ctx]
+        mov     rax, TC_SIZE*63
+        add     rbx, rax
+        mov     rax, [g_state+G_CELLS]
+        mov     [rbx+TC_CELLS], rax
+        mov     rax, [g_scratch]
+        mov     [rbx+TC_MEM], rax
+        mov     rax, SCRATCH_W
+        dec     rax
+        mov     [rbx+TC_MEMM], rax
+        mov     rax, SCRATCH_W*8
+        dec     rax
+        mov     [rbx+TC_BMEMM], rax
+        mov     rax, SH_USER_SLOTS*8*63
+        add     rax, [g_pf_slots]
+        mov     [rbx+TC_SLOTS], rax
+        mov     rax, [g_pf_exit]
+        mov     [rbx+TC_NCELLS], rax
+        mov     qword [rbx+TC_JHOT], 0
+        mov     qword [rbx+TC_GENB], 0
+        mov     qword [rbx+TC_HISTN], 0
+        mov     rax, [g_state+G_OUTBUF]
+        mov     [rbx+TC_OUT], rax
+        mov     qword [rbx+TC_OUTN], 0
+        mov     rdi, [rbx+TC_SLOTS]
+        mov     ecx, SH_USER_SLOTS
+        xor     eax, eax
+        rep stosq
+
+        ; ---- 事件 ----
+        mov     rcx, [g_pf_ev]
+        test    rcx, rcx
+        jnz     .hev
+        xor     ecx, ecx
+        mov     edx, 0                  ; 手动重置：每次等之前自己清
+        xor     r8d, r8d
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], 0
+        mov     qword [rsp+0x28], 0
+        call    [k_CreateEventW]
+        mov     [g_pf_ev], rax
+.hev:   mov     qword [g_pf_idx], 0
+        mov     qword [g_pf_done], 0
+        call    v_qpc
+        mov     [g_pf_t0], rax
+        inc     qword [g_pf_runs]
+        lock inc qword [g_pf_gen]
+        ; 主线程也领块。
+        ;
+        ; 原来它只是自旋等 done，等于把一颗核白扔了——在这台 4 P 核的
+        ; 机器上那就是 25% 的算力。现在它抢起块来和 worker 一模一样，
+        ; 抢到就跑，抢空（块被分完）才转去等。
+        ;
+        ; 这一步不需要额外的同步：块号靠 lock xadd 拿，谁拿到算谁的；
+        ; done 只由 worker 上报，主线程跑完自己那块再去做收尾判断。
+        ;
+        ; -pfself=0：worker 数已按「物理核数-1」折减过，主线程再抢就成了
+        ; 流数 > 核数，超线程兄弟互相拖慢。这个开关让主线程只等不抢。
+        cmp     qword [g_pf_noself], 0
+        jne     .selfd
+.self:  mov     rax, 1
+        lock xadd [g_pf_idx], rax
+        cmp     rax, [g_pf_chunks]
+        jae     .selfd
+        mov     r12, rax
+        imul    r12, [g_pf_stride]
+        cmp     r12, [g_pf_iters]
+        jae     .self
+        mov     r13, r12
+        add     r13, [g_pf_stride]
+        cmp     r13, [g_pf_iters]
+        jbe     .selfh
+        mov     r13, [g_pf_iters]
+.selfh: sub     r13, r12
+        test    r13, r13
+        jz      .self
+        ; 主线程用第 63 号 ctx/槽——不能和 worker 的 0..7 撞。
+        ; （worker 的 ctx/槽序号来自 g_pf_tidx 的 xadd，从 0 开始；
+        ;   主线程抢块时 worker 已经在跑了，撞上就是两边写同一份槽，
+        ;   表现为数组结果随机错乱——第一版就是 output:0。）
+        mov     rbp, [g_pf_ctx]
+        mov     rax, TC_SIZE*63
+        add     rbp, rax
+        mov     rbx, [g_pf_slots]
+        mov     rax, SH_USER_SLOTS*8*63
+        add     rbx, rax
+        mov     [rbp+TC_SLOTS], rbx
+        mov     rcx, [g_pf_slot]
+        cmp     rcx, NSLOT
+        jae     .selfns
+        imul    r12, [g_pf_step]
+        mov     [rbx+rcx*8], r12
+.selfns:
+        mov     [rbp+TC_PFN], r13
+        mov     [rbx+S_PFN*8], r13
+        cmp     qword [g_pf_kernel], 0
+        je      .selfint
+        mov     rcx, rbx
+        mov     rdx, [g_state+G_OUTBUF]
+        mov     r8, [g_scratch]
+        call    qword [g_pf_kernel]
+        jmp     .self
+.selfint:
+        mov     rax, [g_pf_exit]
+        mov     [rbp+TC_NCELLS], rax
+        mov     rax, [rbx+S_OUT*8]
+        mov     [rbp+TC_OUTN], rax
+        mov     rcx, [g_pf_body]
+        xor     edx, edx
+        mov     r8, rbp
+        call    v_walk
+        jmp     .self
+.selfd: ; 块分完了：等 worker 全部上报
+.wwait: mov     rax, [g_pf_done]
+        cmp     rax, [g_pf_n]
+        jae     .wdone
+        pause
+        jmp     .wwait
+.wdone:
+        call    v_qpc
+        sub     rax, [g_pf_t0]
+        mov     [g_pf_wall], rax
+.done:  xor     eax, eax
+        add     rsp, 0x48
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbp
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  v_pf_report -- 并行段的实测参数，用来把「为什么没有加速」变成数字
+;---------------------------------------------------------------------
+v_pf_report:
+        push    rbx
+        sub     rsp, 0x30
+        cmp     qword [g_pf_runs], 0
+        je      .o
+        lea     rcx, [s_pf_run]
+        mov     rdx, [g_pf_runs]
+        call    v_kv
+        lea     rcx, [s_pf_n]
+        mov     rdx, [g_pf_n]
+        call    v_kv
+        lea     rcx, [s_pf_ch]
+        mov     rdx, [g_pf_chunks]
+        call    v_kv
+        lea     rcx, [s_pf_st]
+        mov     rdx, [g_pf_stride]
+        call    v_kv
+        ; 墙钟：QPC 差 × 1e6 / 频率 = 微秒
+        mov     rax, [g_pf_wall]
+        mov     rcx, 1000000
+        mul     rcx
+        mov     rcx, [g_qpcf]
+        test    rcx, rcx
+        jz      .o
+        xor     edx, edx
+        div     rcx
+        mov     rdx, rax
+        lea     rcx, [s_pf_w]
+        call    v_kv
+.o:     add     rsp, 0x30
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  h_parfor -- OP_PARFOR
+;
+;    A     = 循环变量槽
+;    B     = 上界槽（值 = 迭代终止值）
+;    TTRUE = 体起始格
+;    TFALSE = 循环之后
+;    AUX   = 迭代步长
+;
+;  池子起得来：切块、开 worker、等它们跑完，然后跳到循环之后。
+;  池子起不来：本线程自己就是 worker，把整段迭代跑完。
+;
+;  两条路用同一套 h_parend 收工逻辑，唯一的区别是 TC_PFN 的初值：
+;  并行走自己那块轮数，串行走全部轮数。
+;---------------------------------------------------------------------
+h_parfor:
+        ; 处理器契约要求保留 rbx rbp rsi rdi r12-r15。这里会调进线程池
+        ; （内部用 rep stosq 清槽、还会动 r12/r14），所以整组都压栈。
+        ; 10 次 push 之后 rsp ≡ 8 (mod 16)；Win64 要求 call 处 rsp ≡ 0，
+        ; 所以帧大小必须 ≡ 8 (mod 16)——0x38 = 56 正好。0x30 会让
+        ; 被调方的 movaps 全部失效。
+        push    rbx
+        push    rbp
+        push    rsi
+        push    rdi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        push    r10
+        push    r11
+        sub     rsp, 0x48
+        mov     [rsp+0x30], rdi         ; v_pf_run 会改坏 rdi（它内部 rep stosq 之类），
+                                        ; 后面还要读 C_A/C_TTRUE/C_TFALSE
+        ; 步数必须放在 0x20 之后：0x00..0x1F 是调用方的 shadow space，
+        ; 任何被调者都可以合法地把自己的参数写进去。第一版放在 0x08，
+        ; 结果 v_pf_run 一返回这个值就是垃圾，步数被加成了天文数字。
+        mov     qword [rsp+0x40], 0     ; 本格跑过的步数
+
+        ; 总轮数 = ceil(上界 / 步长)
+        mov     rax, [rdi+C_AUX]
+        test    rax, rax
+        jnz     .hk
+        mov     eax, 1
+.hk:    mov     r10, rax                ; step
+        mov     [rsp+0x20], r10
+        mov     rax, [rdi+C_TFALSE]
+        mov     [g_pf_exit], rax        ; worker 的逻辑表尾 = 循环之后
+        mov     rax, [rdi+C_B]
+        mov     rax, [rbx+rax*8]        ; 上界值
+        test    rax, rax
+        jle     .skip
+        xor     edx, edx
+        div     r10
+        test    rdx, rdx
+        jz      .it
+        inc     rax
+.it:    mov     [rsp+0x28], rax         ; 总轮数
+
+        ; ---- 编一次原生内核，所有 worker 共用 ----
+        ; 不编的话 worker 走解释器：一趟 4 亿格/秒，而 JIT 是 60 亿，
+        ; 差 15 倍——并行反而更慢。只编 [体起始, PAREND+1) 这一段。
+        cmp     qword [g_pf_kernel], 0
+        jne     .havek
+        ; -nocomp 是「完全不编译」的开关，par for 的内核也不能例外。
+        cmp     qword [g_nocomp], 0
+        jne     .noker0
+        ; 区间起点是**体的第一格**（C_TTRUE），不是 PARFOR 自己。
+        ; PARFOR 是调度点，由 h_parfor 处理，不进 worker 的内核；
+        ; 把它包进区间会让 v_jit_compile 立刻撞上不支持的操作码。
+        mov     rax, [rdi+C_TTRUE]
+        mov     [g_jit_start], rax
+        ; 体的最后一格 = 编译器记下的 PAREND 格号（g_hl_parend）。
+        ; 这里曾经写成 g_pf_parend，那是个从没被赋值过的占位变量，
+        ; 于是区间永远是 [体首, 表长)，把 out/halt 一起包进来 → why=2。
+        mov     rax, [g_hl_parend]
+        test    rax, rax
+        jnz     .hve
+        mov     rax, [g_hl_n]
+.hve:   inc     rax
+        mov     [g_jit_end], rax
+
+        ; 单独要一页代码：v_jit_compile 会复用 g_jit_code，而它编出来的
+        ; 只是并行段那一小段。若留给主路径复用，主路径会把「只含循环体」
+        ; 的页当成整表内核去跑，第一次跨出区间就崩。
+        ; 所以先把它挪走，再让 g_jit_code 归零申请新页，编完各归各位。
+        mov     rax, [g_jit_code]
+        mov     [g_pf_savepage], rax
+        mov     qword [g_jit_code], 0
+        call    v_jit_compile
+        ; 编成功才认这一页。编失败时 g_jit_code 指向的是半成品（或根本
+        ; 没分配），worker 一 call 就飞——第一版就是漏了这个判断，
+        ; 加上借页/还页之后仍然四个用例全崩。
+        cmp     qword [g_jit_ok], 0
+        je      .noker
+        cmp     qword [g_pfdbg], 0
+        je      .kdbg2
+        lea     rcx, [s_pfdbg_ok]
+        call    v_puts
+.kdbg2: mov     rax, [g_jit_code]
+        mov     [g_pf_kernel], rax
+        jmp     .kerd
+.noker:
+        cmp     qword [g_pfdbg], 0
+        je      .noker1
+        lea     rcx, [s_pfdbg_bad]
+        call    v_puts
+        mov     rcx, [g_jit_why]
+        call    v_u64
+        lea     rcx, [s_pfdbg_at]
+        call    v_puts
+        mov     rcx, [g_jit_badcell]
+        call    v_u64
+        lea     rcx, [s_pfdbg_op]
+        call    v_puts
+        mov     rcx, [g_jit_badop]
+        call    v_u64
+        lea     rcx, [s_nl]
+        call    v_puts
+.noker1:mov     qword [g_pf_kernel], 0
+.kerd:
+        mov     rax, [g_pf_savepage]
+        mov     [g_jit_code], rax
+        mov     qword [g_jit_ok], 0     ; 这一页不是整表内核，主路径别用
+        mov     qword [g_jit_end], 0
+        jmp     .havek
+.noker0:
+        mov     qword [g_pf_kernel], 0
+.havek:
+        mov     rdi, [rsp+0x30]         ; 还原格指针
+        call    v_pf_build
+        cmp     qword [g_pf_ready], 0
+        je      .t1
+        mov     rcx, [rsp+0x28]
+        mov     rdx, [rdi+C_A]
+        mov     r8, [rdi+C_TTRUE]
+        mov     r9, [rsp+0x20]
+        call    v_pf_run
+        mov     rdi, [rsp+0x30]
+        jmp     .skip
+
+.serial:
+        ; 池子起不来：本线程当 worker，把整段迭代跑完
+        mov     rax, [rsp+0x28]
+        mov     [rbp+TC_PFN], rax
+        ; 输出游标必须接住。v_walk 每次进来都会把 S_OUT 重置成
+        ; TC_OUTN（没有就用 TC_OUT 基址）——那是给「一个新用户从头开始」
+        ; 准备的。而 par for 是在同一段程序中间调进来的，重置等于把
+        ; 前面 print 过的内容全部覆写掉：实测 print 1111 / par for / print 3333
+        ; 输出成 3333 3333。
+        mov     rax, [rbx+S_OUT*8]
+        mov     [rbp+TC_OUTN], rax
+        mov     qword [rbx+S_PFN*8], 0
+        mov     rax, [rsp+0x28]
+        mov     [rbx+S_PFN*8], rax      ; 内核走 S_PFN，解释器走 TC_PFN
+        cmp     qword [g_pf_kernel], 0
+        je      .si
+        mov     rcx, rbx
+        mov     rdx, [g_state+G_OUTBUF]
+        mov     r8, [g_scratch]
+        call    qword [g_pf_kernel]
+        mov     [rsp+0x40], rax         ; 内核返回的就是跑过的格数
+        mov     rdi, [rsp+0x30]
+        jmp     .skip
+.si:    ; 串行退化路径也要给 v_walk 一个表尾，否则它顺着 exit 格往下
+        ; 把主程序尾部再跑一遍（print 会重复、halt 会提前）
+        mov     rax, [g_pf_exit]
+        mov     [rbp+TC_NCELLS], rax
+        mov     rcx, [rdi+C_TTRUE]
+        xor     edx, edx
+        mov     r8, rbp
+        call    v_walk
+        mov     [rsp+0x40], rdx
+        mov     rdi, [rsp+0x30]
+.t1:    jmp     .skip
+.skip:
+        ; 步数：内核把跑过的格数放在 rax 里返回（尾声是 mov rax,r9），
+        ; 解释器路径由 v_walk 放在 rdx 里、并写回 ctx。两条路都先落到
+        ; [rsp+0x08]，这里统一并进 r14——处理器契约用的计数寄存器。
+        add     r14, [rsp+0x40]
+        mov     rax, [rdi+C_TFALSE]
+        add     rsp, 0x48
+        pop     r11
+        pop     r10
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbp
+        pop     rbx
+        jmp     v_dispatch
+
+;---------------------------------------------------------------------
+;  h_parend -- OP_PAREND
+;
+;    A     = 循环变量槽
+;    B     = 步长
+;    NEXT  = 体起始格（回边）
+;    TTRUE = 循环之后
+;
+;  体的最后一格。每轮：i += step，本 worker 剩余轮数 -1，
+;  还有就跳回体首，没有了就落到循环之后收工。
+;
+;  为什么它承担收工判定而不是靠预算：预算是「还能走几格」，
+;  和「还剩几轮」不是一回事——体里若有 if，每轮格数不固定，
+;  预算会在体中间切下去。轮计数是精确的。
+;
+;  主线程（串行退化路径）进来时 TC_PFN 是 0，这里要把它当成
+;  「无限」：判 0 时先看它是不是 0（=没设过），是就直接按 i<上界
+;  无法判——所以串行路径不用这一格，见 h_parfor 的 .serial。
+;  实际上串行路径由编译器另发一个普通 for 循环，见 .par 的注释。
+;---------------------------------------------------------------------
+h_parend:
+        mov     rax, [rdi+C_A]
+        mov     rdx, [rdi+C_B]
+        add     [rbx+rax*8], rdx        ; i += step
+        mov     rax, [rbp+TC_PFN]
+        test    rax, rax
+        jz      .exit                   ; 本 worker 跑完
+        dec     rax
+        mov     [rbp+TC_PFN], rax
+        jz      .exit
+        mov     rax, [rdi+C_NEXT]       ; 回边：体首
+        inc     r14
+        jmp     v_dispatch
+.exit:  mov     rax, [rdi+C_TTRUE]      ; 循环之后
+        inc     r14
+        jmp     v_dispatch

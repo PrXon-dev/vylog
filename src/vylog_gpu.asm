@@ -46,6 +46,8 @@ section '.data' data readable writeable
 
 GMAXA       = 16            ; resident array slots (a..p, one per base)
 GPAD        = 512           ; slack so a later size bump cannot overflow
+GPUHOST     = 4*1024*1024   ; pinned staging chunk (large enough for the
+                            ; biggest array this language can address)
 
 ;---------------------------------------------------------------------
 ;  driver state
@@ -604,6 +606,27 @@ v_gpu_init:
         test    rax, rax
         jz      .fail
         mov     [g_gpu_ret], rax
+
+        ; ---- pinned staging buffer ----
+        ; cuMemcpyHtoD out of ordinary pageable memory makes the driver
+        ; stage every transfer through its own bounce buffer: measured
+        ; 5.9 GB/s, and far worse on this machine (8 MB took 33 ms, i.e.
+        ; 0.25 GB/s). Copying into a pinned buffer first and DMA-ing out
+        ; of it is what reaches the 12.8 GB/s in the header. The extra
+        ; memcpy is cheaper than the driver's hidden one because it is
+        ; a plain cached copy with no per-page pinning.
+        ; cuMemHostAlloc(void **pp, size_t bytes, unsigned flags)
+        lea     rcx, [rsp+0x20]
+        mov     rdx, GPUHOST
+        xor     r8d, r8d                ; CU_MEMHOSTALLOC_PORTABLE = 0
+        call    [g_p_cuMemHostAlloc]
+        test    rax, rax
+        jnz     .nopin                  ; no pinned buffer: stay pageable
+        mov     rax, [rsp+0x20]
+        test    rax, rax
+        jz      .nopin
+        mov     [g_gpu_host], rax
+        mov     qword [g_gpu_hostsz], GPUHOST
 
 .nopin:
         mov     qword [g_gpu_step], 9
