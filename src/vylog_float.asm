@@ -633,7 +633,7 @@ BF_MUL      = 14    ; fmulv(c, a, b, n)    c = a * b
 BF_AXPY     = 15    ; fsaxpy(c, a, k, n)   c = a*k + c   (k 是 f64 位模式)
 BF_SCALE    = 16    ; fscalev(c, a, k, n)  c = a * k
 BF_MADD     = 17    ; fmaddv(c, a, b, n)   c += a*b
-BF_COUNT    = 18
+BF_COUNT    = 19    ; 18 = gsumv (GPU reduction, falls back to k_sum64)
 
 ;---------------------------------------------------------------------
 ;  k_fsum: rax = sum(a[i])  (f64)

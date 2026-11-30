@@ -58,7 +58,11 @@ BK_MIN      = 7     ; minv(a, n)            -> min
 BK_MAX      = 8     ; maxv(a, n)            -> max
 BK_ABS      = 9     ; absv(c, a, n)         c = |a|
 BK_MADD     = 10    ; maddv(c, a, b, n)     c += a*b
-BK_COUNT    = 19
+BK_COUNT    = 20
+
+; 18 = gsumv: the GPU reduction. Falls back to k_sum64 when the GPU
+; core cannot come up, so the same cell always produces an answer.
+BK_GSUM     = 18
 
 ;---------------------------------------------------------------------
 ;  h_batch -- the grid side of the batch core
@@ -726,3 +730,4 @@ batch_tab:
         dq      k_matmul, k_min, k_max, k_abs, k_maddv
         dq      k_fsum, k_fdot, k_faddv, k_fmulv, k_fsaxpy
         dq      k_fscale, k_fmaddv
+        dq      k_gsum                  ; 18: BK_GSUM

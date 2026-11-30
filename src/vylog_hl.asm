@@ -1788,6 +1788,13 @@ hl_try_batch:
         mov     r15, 17
         jmp     .have
 .nkd17:
+        lea     r8, [kw_gsumv]
+        call    hl_kw
+        test    rax, rax
+        jz      .nkd18
+        mov     r15, BK_GSUM
+        jmp     .have
+.nkd18:
         xor     eax, eax
         jmp     .ret
 .have:
@@ -1824,6 +1831,8 @@ hl_try_batch:
         cmp     r15, 7
         je      .formA
         cmp     r15, 8
+        je      .formA
+        cmp     r15, BK_GSUM            ; gsumv(a, n)
         je      .formA
         cmp     r15, 11              ; fsumv   (a, n)
         je      .formA
@@ -4456,6 +4465,7 @@ kw_fmulv db 'fmulv',0
 kw_fsaxpy db 'fsaxpy',0
 kw_fscalev db 'fscalev',0
 kw_fmaddv db 'fmaddv',0
+kw_gsumv  db 'gsumv',0
 
 ;---------------------------------------------------------------------
 ;  编译错误报告：行号 + 源码行 + 插入符 + 原因
@@ -4944,6 +4954,8 @@ v_phase_hl:
         call    v_kv
 .nospd:
 
+        ; ---- GPU core counters ----
+        call    v_gpu_report
         ; ---- opcode 热度表 ----
         cmp     qword [g_prof_on], 0
         je      .noprof2

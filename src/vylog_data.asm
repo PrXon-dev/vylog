@@ -373,6 +373,8 @@ kern_table:
   k_K32GetProcessMemoryInfo   dq RVA _K32GetProcessMemoryInfo
   k_GetModuleFileNameA        dq RVA _GetModuleFileNameA
   k_GetLastError              dq RVA _GetLastError
+  k_LoadLibraryA              dq RVA _LoadLibraryA
+  k_GetProcAddress            dq RVA _GetProcAddress
   k_GetLogicalProcessorInformationEx dq RVA _GetLogicalProcessorInformationEx
   k_CreateEventW              dq RVA _CreateEventW
   k_SetEvent                  dq RVA _SetEvent
@@ -475,6 +477,12 @@ _GetModuleFileNameA dw 0
 align 8
 _GetLastError dw 0
   db 'GetLastError',0
+align 8
+_LoadLibraryA dw 0
+  db 'LoadLibraryA',0
+align 8
+_GetProcAddress dw 0
+  db 'GetProcAddress',0
 align 8
 _WSAStartup dw 0
   db 'WSAStartup',0
