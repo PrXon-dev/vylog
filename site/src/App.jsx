@@ -1,20 +1,8 @@
+import { useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Separator } from '@/components/ui/separator'
-
-function Code({ children, title }) {
-  return (
-    <div className="rounded-lg border border-border bg-[#0a0a0c] overflow-hidden">
-      {title && (
-        <div className="px-4 py-2 border-b border-border text-xs text-muted-foreground font-mono">
-          {title}
-        </div>
-      )}
-      <pre className="code-block p-4 overflow-x-auto text-[#d4d4d8]">{children}</pre>
-    </div>
-  )
-}
+import { Code, Output, Note, Section, Stat, Table } from '@/components/doc-kit'
 
 const NAV = [
   ['为什么', '#why'],
@@ -28,16 +16,15 @@ const NAV = [
 export default function App() {
   return (
     <div className="min-h-screen">
-      {/* ---------- 导航 ---------- */}
       <header className="sticky top-0 z-50 border-b border-border bg-background/80 backdrop-blur-xl">
         <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+          <a href="#/" className="flex items-center gap-3">
             <div className="w-8 h-8 rounded bg-primary/15 border border-primary/40 flex items-center justify-center">
               <span className="text-primary font-mono font-bold text-sm">V</span>
             </div>
             <span className="font-semibold tracking-tight">Vylog&nbsp;64</span>
             <Badge variant="outline" className="text-[10px] font-mono">v0.1</Badge>
-          </div>
+          </a>
           <nav className="hidden md:flex items-center gap-6">
             {NAV.map(([label, href]) => (
               <a
@@ -48,6 +35,9 @@ export default function App() {
                 {label}
               </a>
             ))}
+            <Button size="sm" variant="outline" asChild>
+              <a href="#/docs">文档</a>
+            </Button>
             <Button size="sm" asChild>
               <a href="#start">下载</a>
             </Button>
@@ -78,11 +68,10 @@ export default function App() {
               <a href="#start">开始使用</a>
             </Button>
             <Button size="lg" variant="outline" asChild>
-              <a href="#model">看它怎么工作</a>
+              <a href="#/docs">读教程</a>
             </Button>
           </div>
 
-          {/* 一格 */}
           <div className="mt-16 max-w-3xl">
             <div className="text-xs text-muted-foreground font-mono mb-3">一格 = 64 字节</div>
             <div className="flex flex-wrap gap-px rounded-lg overflow-hidden border border-border">
@@ -118,73 +107,71 @@ export default function App() {
       {/* ---------- 为什么 ---------- */}
       <Section id="why" title="为什么要有这门语言" subtitle="三件别的语言做不到的事">
         <div className="grid md:grid-cols-3 gap-5">
-          <Feature
-            n="01"
-            title="位置是格号，不是地址"
-            body="保存一个 (格号, 版本) 就能冻结整个程序状态。断点续传、时间旅行、进程迁移——都是同一条指令。"
-          />
-          <Feature
-            n="02"
-            title="表是可写的"
-            body="程序运行期能 emit 新格子、patch 改旧格子。编译器不锁死任何东西，热路径可以就地变形状。"
-          />
-          <Feature
-            n="03"
-            title="没有函数、没有栈、没有对象"
-            body="「函数」是一段格子加一条槽号约定。参数和返回地址全在寄存器里，一次内存往返都没有。"
-          />
+          {[
+            [
+              '01',
+              '位置是格号，不是地址',
+              '保存一个 (格号, 版本) 就能冻结整个程序状态。断点续传、时间旅行、进程迁移——都是同一条指令。',
+            ],
+            [
+              '02',
+              '表是可写的',
+              '程序运行期能 emit 新格子、patch 改旧格子。编译器不锁死任何东西，热路径可以就地变形状。',
+            ],
+            [
+              '03',
+              '没有函数、没有栈、没有对象',
+              '「函数」是一段格子加一条槽号约定。参数和返回地址全在寄存器里，一次内存往返都没有。',
+            ],
+          ].map(([n, title, body]) => (
+            <Feature key={n} n={n} title={title} body={body} />
+          ))}
         </div>
-
-        <div className="mt-10 rounded-lg border border-border bg-card p-6 md:p-8">
-          <p className="text-muted-foreground leading-relaxed">
-            解释器和编译器都要做一件事：把源码翻译成机器能动的东西，然后不停地查表分发。
-            <span className="text-foreground">Vylog 把这张表直接给你。</span>
-            你不必接受它的分发策略——你可以换掉、合并、或者整个跳过。
-          </p>
-        </div>
+        <p className="mt-10 text-muted-foreground leading-relaxed max-w-3xl">
+          解释器和编译器都要做一件事：把源码翻译成机器能动的东西，然后不停地查表分发。
+          Vylog 把这张表直接给你。你不必接受它的分发策略——你可以换掉、合并、或者整个跳过。
+        </p>
       </Section>
 
       <Separator />
 
       {/* ---------- 模型 ---------- */}
       <Section id="model" title="它怎么跑" subtitle="一条直接跳转，不是分支预测">
-        <div className="grid md:grid-cols-2 gap-8 items-start">
-          <div className="space-y-6">
-            <p className="text-muted-foreground leading-relaxed">
-              主循环只做三件事：取 <code className="text-primary font-mono text-sm">op</code>、
-              执行、跳到 <code className="text-primary font-mono text-sm">next</code>。
-            </p>
-            <p className="text-muted-foreground leading-relaxed">
-              <code className="text-primary font-mono text-sm">next</code> 是编译器预先填好的，
-              所以「顺序执行」是一次直接跳转——没有比较链，没有间接分派。
+        <div className="grid md:grid-cols-2 gap-10 items-start">
+          <div>
+            <p className="text-muted-foreground leading-relaxed mb-6">
+              主循环只做三件事：取 op、 执行、跳到 next。
+              <span className="text-foreground">
+                {' '}
+                next 是编译器预先填好的，
+                所以「顺序执行」是一次直接跳转——没有比较链，没有间接分派。
+              </span>{' '}
               热区还能整段编译成原生码。
             </p>
-            <div className="space-y-3 pt-2">
+            <div className="space-y-3">
               {[
                 ['顺', '一格接一格，直接跳转'],
                 ['转', '条件跳转目标存在 true/false 字段'],
                 ['返', 'jmpi 从寄存器取格号跳回'],
                 ['改', 'emit / patch 在运行期改表'],
               ].map(([k, v]) => (
-                <div key={k} className="flex gap-3 items-start">
-                  <span className="w-7 h-7 shrink-0 rounded bg-primary/15 border border-primary/30 flex items-center justify-center font-mono text-xs text-primary">
-                    {k}
-                  </span>
-                  <span className="text-sm text-muted-foreground pt-1">{v}</span>
+                <div key={k} className="flex gap-3 text-sm">
+                  <span className="font-mono text-primary w-5 shrink-0">{k}</span>
+                  <span className="text-muted-foreground">{v}</span>
                 </div>
               ))}
             </div>
           </div>
           <Code title="主循环的心脏">
 {`v_dispatch:
-    movzx eax, byte [rsi]      ; 取 op
-    lea   rcx, [op_table]
-    jmp   [rcx + rax*8]        ; 尾调用，无 call/ret
+  movzx eax, byte [rsi]      ; 取 op
+  lea   rcx, [op_table]
+  jmp   [rcx + rax*8]        ; 尾调用，无 call/ret
 
 op_add:
-    add   rax, [rsi+8]
-    lea   rsi, [rsi+64]        ; 下一格
-    jmp   v_dispatch           ; 回来
+  add   rax, [rsi+8]
+  lea   rsi, [rsi+64]        ; 下一格
+  jmp   v_dispatch           ; 回来
 
 ; 这就是全部。没有递归下降，
 ; 没有 AST 遍历，没有解释器循环。`}
@@ -266,6 +253,12 @@ print a                     ; 6`}
               </div>
             ))}
           </div>
+        </div>
+
+        <div className="mt-8">
+          <Button variant="outline" asChild>
+            <a href="#/docs">完整教程：语法 / 数组 / 库 / I/O / 性能 →</a>
+          </Button>
         </div>
       </Section>
 
@@ -360,93 +353,75 @@ print total             ; 76`}
       {/* ---------- 开始 ---------- */}
       <Section id="start" title="开始" subtitle="一个 exe，零依赖">
         <div className="grid md:grid-cols-2 gap-6">
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">解释执行</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Code>vylog.exe hello.vy</Code>
-              <p className="text-xs text-muted-foreground mt-4 leading-relaxed">
-                直接跑，热区自动 JIT。适合开发和交互。
-              </p>
-            </CardContent>
-          </Card>
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">编译成独立 exe</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <Code>vylog.exe hello.vy -aot=hello.exe</Code>
-              <p className="text-xs text-muted-foreground mt-4 leading-relaxed">
-                产出 PE64，不依赖运行时。启动 ~1 ms。
-              </p>
-            </CardContent>
-          </Card>
+          <div className="rounded-lg border border-border bg-card p-6">
+            <h4 className="font-semibold mb-3">解释执行</h4>
+            <Code title="直接跑，热区自动 JIT">{`sdk\\bin\\vylog.exe hello.vy`}</Code>
+            <p className="text-sm text-muted-foreground mt-3">适合开发和交互。</p>
+          </div>
+          <div className="rounded-lg border border-border bg-card p-6">
+            <h4 className="font-semibold mb-3">编译成独立 exe</h4>
+            <Code title="产出 PE64，不依赖运行时">{`vylog.exe hello.vy -aot=hello.exe`}</Code>
+            <p className="text-sm text-muted-foreground mt-3">启动 ~1 ms。</p>
+          </div>
         </div>
 
-        <div className="mt-8 rounded-lg border border-primary/30 bg-primary/5 p-6 md:p-8">
-          <h3 className="font-semibold mb-3">仓库里有什么</h3>
+        <div className="mt-10 rounded-lg border border-border bg-card p-6">
+          <h4 className="font-semibold mb-4">仓库里有什么</h4>
           <div className="grid md:grid-cols-2 gap-x-8 gap-y-2 text-sm font-mono text-muted-foreground">
-            <div><span className="text-primary">sdk/bin/</span>vylog.exe</div>
-            <div><span className="text-primary">sdk/</span>AGENTS.md — 语言说明书</div>
-            <div><span className="text-primary">sdk/examples/</span>06 个可跑例子</div>
-            <div><span className="text-primary">src/</span>FASM 运行时源码</div>
-            <div><span className="text-primary">site/</span>这个网站</div>
-            <div><span className="text-primary">bench_*/</span>基准测试套件</div>
+            {[
+              ['sdk/bin/vylog.exe', '解释器 + 编译器'],
+              ['sdk/AGENTS.md', '语言说明书'],
+              ['sdk/examples/', '六个可跑例子'],
+              ['src/', 'FASM 运行时源码'],
+              ['site/', '这个网站'],
+              ['bench_*/', '基准测试套件'],
+            ].map(([a, b]) => (
+              <div key={a} className="flex justify-between gap-4">
+                <span className="text-foreground">{a}</span>
+                <span className="text-right">{b}</span>
+              </div>
+            ))}
           </div>
         </div>
       </Section>
 
       {/* ---------- 页脚 ---------- */}
-      <footer className="border-t border-border mt-20">
-        <div className="max-w-6xl mx-auto px-6 py-12">
-          <div className="flex flex-col md:flex-row justify-between gap-8">
-            <div>
-              <div className="flex items-center gap-3 mb-3">
-                <div className="w-7 h-7 rounded bg-primary/15 border border-primary/40 flex items-center justify-center">
-                  <span className="text-primary font-mono font-bold text-xs">V</span>
-                </div>
-                <span className="font-semibold">Vylog 64</span>
+      <footer className="border-t border-border mt-10">
+        <div className="max-w-6xl mx-auto px-6 py-12 flex flex-col md:flex-row justify-between gap-8">
+          <div>
+            <div className="flex items-center gap-3 mb-3">
+              <div className="w-7 h-7 rounded bg-primary/15 border border-primary/40 flex items-center justify-center">
+                <span className="text-primary font-mono font-bold text-xs">V</span>
               </div>
-              <p className="text-sm text-muted-foreground max-w-xs leading-relaxed">
-                一门让你直接改写主循环的语言。
-              </p>
+              <span className="font-semibold">Vylog 64</span>
             </div>
-            <div className="flex gap-12 text-sm">
-              <div className="space-y-2">
-                <div className="font-medium mb-3">文档</div>
-                <a href="#model" className="block text-muted-foreground hover:text-foreground">语言模型</a>
-                <a href="#code" className="block text-muted-foreground hover:text-foreground">语法</a>
-                <a href="#lib" className="block text-muted-foreground hover:text-foreground">库与 ABI</a>
+            <p className="text-sm text-muted-foreground">一门让你直接改写主循环的语言。</p>
+          </div>
+          <div className="flex gap-14 text-sm">
+            <div>
+              <div className="font-medium mb-3">文档</div>
+              <div className="space-y-2 text-muted-foreground">
+                <a href="#/docs" className="block hover:text-foreground">教程</a>
+                <a href="#model" className="block hover:text-foreground">语言模型</a>
+                <a href="#/docs" className="block hover:text-foreground">库与 ABI</a>
               </div>
-              <div className="space-y-2">
-                <div className="font-medium mb-3">项目</div>
-                <a href="#start" className="block text-muted-foreground hover:text-foreground">下载</a>
-                <a href="#perf" className="block text-muted-foreground hover:text-foreground">性能</a>
-                <a href="https://github.com" className="block text-muted-foreground hover:text-foreground">GitHub</a>
+            </div>
+            <div>
+              <div className="font-medium mb-3">项目</div>
+              <div className="space-y-2 text-muted-foreground">
+                <a href="#start" className="block hover:text-foreground">下载</a>
+                <a href="#perf" className="block hover:text-foreground">性能</a>
               </div>
             </div>
           </div>
-          <div className="mt-10 pt-6 border-t border-border text-xs text-muted-foreground font-mono">
+        </div>
+        <div className="border-t border-border">
+          <div className="max-w-6xl mx-auto px-6 py-5 text-xs text-muted-foreground">
             MIT License · Built with FASM · Windows x64
           </div>
         </div>
       </footer>
     </div>
-  )
-}
-
-function Section({ id, title, subtitle, children }) {
-  return (
-    <section id={id} className="max-w-6xl mx-auto px-6 py-20 md:py-24">
-      <div className="mb-12">
-        <h2 className="text-3xl md:text-4xl font-bold tracking-tight">{title}</h2>
-        {subtitle && (
-          <p className="mt-3 text-lg text-muted-foreground">{subtitle}</p>
-        )}
-      </div>
-      {children}
-    </section>
   )
 }
 
@@ -456,18 +431,6 @@ function Feature({ n, title, body }) {
       <div className="font-mono text-xs text-primary mb-4">{n}</div>
       <h3 className="font-semibold mb-3">{title}</h3>
       <p className="text-sm text-muted-foreground leading-relaxed">{body}</p>
-    </div>
-  )
-}
-
-function Stat({ value, unit, label }) {
-  return (
-    <div className="rounded-lg border border-border bg-card p-6">
-      <div className="flex items-baseline gap-2">
-        <span className="text-3xl font-bold tracking-tight text-primary">{value}</span>
-        <span className="text-xs text-muted-foreground font-mono">{unit}</span>
-      </div>
-      <div className="text-xs text-muted-foreground mt-2">{label}</div>
     </div>
   )
 }
