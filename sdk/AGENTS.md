@@ -61,7 +61,20 @@ print s                            ; 60
 
 ## 3. 语法速查
 
-### 变量
+这一节是**完整清单**。37 个关键词，每个都实测过。
+
+### 3.1 全部关键词
+
+```
+var  while  for  if  else  then  break  continue
+print  len  cell  jump  goto  sys  par
+emit  patch
+sumv dotv addv am2v mulv axpyv maddv matmul minv maxv absv
+fsumv fdotv faddv fmulv fsaxpy fscalev fmaddv gsumv
+requires
+```
+
+### 3.2 变量
 
 ```vylog
 var x = 0                  ; 标量
@@ -71,56 +84,139 @@ var c = [1, 2, 3]          ; 字面量
 var d = bit[1000]          ; 位数组（省内存，但每次访问 8 条指令）
 ```
 
-**声明顺序就是槽号。** 前 6 个变量住寄存器，第 7 个起退回内存。
+**声明顺序就是槽号，从 0 开始数。** 前 6 个变量（槽 0~5）住寄存器，第 7 个（槽 6）起退回内存。
 
-### 控制流
+一行只能声明一个变量，`var a, b, c = 0` 是编译错误。
+
+### 3.3 控制流
 
 ```vylog
-if a < b {
-  ...
-}
+if a < b { ... }
+if a < b { ... } else { ... }
 
-if a < b {
-  ...
-} else {
-  ...
-}
+; 跳到标签的形式：条件为真时跳到 @x，跳过中间语句
+if a == 1 then @x
+print 88      ; 条件为真时这行被跳过
+@x:
+print 99
 
-while i < n {
-  ...
-}
-
-for 条件 { }              ; 没有 for i:=0;...;i++ 这种形式
+while i < n { ... }       ; 花括号必须有，不能省
+for 条件 { }              ; 和 while 等价，没有三段式 for
 
 break
 continue
 
-@label:                   ; 标签
-goto @label
+@label:
+goto @label               ; 直接跳标签（编译期解析）
 t = cell(@label)          ; 取标签的格号
+jump t                    ; 跳变量里的格号
 ```
 
-**没有 `jump @label`。** 跳转只能 `jump <变量>`：目标必须是变量，
+**`else` 只能配花括号，不能 `else @label`。** 实测报错。
+
+**没有 `jump @label`。** 跳转只能 `jump <变量>`，目标必须是变量，
 所以插入新语句不会静默断掉跳转。
 
-### 运算
+### 3.4 运算
 
 ```vylog
-+ - * / %                 ; 整数运算
++ - * / %                 ; 算术
 == != < <= > >=           ; 比较
 ```
 
-**全整数，没有浮点**（f64 内核只服务 `fsumv` 那组批量函数）。
+**比较结果不能当值用。** `c = a < b` 编译不过，比较只能出现在
+`if` / `while` / `for` 的条件位置：
+
+```vylog
+if a < b { print 1 }      ; 对
+c = a < b                 ; 错：编译错误
+```
+
+复合赋值全部支持：
+
+```vylog
+a += b    a -= b    a *= b    a /= b    a %= b
+```
 
 **没有位运算。** `&` `|` `^` `<<` `>>` 都不支持，写了会报
 `expression expected`。要用移位就乘除 2 的幂，要用位掩码就用 `%`。
 
-复合赋值可以写，但只在语句开头有效：
+**标量没有浮点。** 浮点只在 `fsumv` 那组内核里。
+
+> ⚠️ `var x = 1.5` **能编译通过、不报错，但 `print x` 什么都不输出**。
+> 这是静默失败，不是语法错误。要检查的是：你的标量是不是被写成了小数。
+
+### 3.5 输出
 
 ```vylog
-a += b        ; 可以
-a = a + b     ; 等价
+print a                   ; 一个值
+print a, b, c             ; 多个值，空格分隔
 ```
+
+没有字符串字面量，`print "abc"` 编译错误。
+
+### 3.6 程序即数据
+
+```vylog
+H = emit(op, A, B)        ; 追加一格，返回格号
+patch H, 字段, 值          ; 改一格的一个字段
+```
+
+字段号（qword 下标）：`0=op 1=A 2=B 3=next 4=ver 5=true 6=false 7=aux`
+
+**条件是 5/6，`jmp` 是 3。** 写错不报错，静默跳错地方。
+
+### 3.7 向量内核（`batch` 核心）
+
+两类签名，别混：
+
+| 类型 | 签名 | 结果 |
+|---|---|---|
+| **归约** | `sumv(a,n)` `dotv(a,b,n)` `minv(a,n)` `maxv(a,n)` | **返回值** |
+| **逐元素** | `addv(c,a,b,n)` `am2v(c,a,b,n)` `mulv(c,a,b,n)` `axpyv(c,a,b,n)` `maddv(c,a,b,n)` `absv(c,a,n)` `matmul(c,a,b,n)` | **写进 c，不返回值** |
+
+逐元素那几个如果写成 `r = addv(c,a,b,n)`，`r` 拿到的是一个**垃圾值**
+（内核留下的指针残数），不是结果。要读 `c`。
+
+语义：
+
+```vylog
+sumv(a,n)        → a[0]+a[1]+...+a[n-1]
+dotv(a,b,n)      → a·b
+addv(c,a,b,n)    → c = a + b
+am2v(c,a,b,n)    → c = a + b*2        (移位实现，和加法一样快)
+mulv(c,a,b,n)    → c = a * b
+axpyv(c,a,b,n)   → c = a * b
+maddv(c,a,b,n)   → c += a * b
+absv(c,a,n)      → c = |a|
+matmul(c,a,b,n)  → n×n 方阵乘
+```
+
+浮点版前缀 `f`：`fsumv fdotv faddv fmulv fsaxpy fscalev fmaddv`。
+GPU 版：`gsumv(a,n)`，数组 ≥ 4 MB 才走 GPU。
+
+### 3.8 并行：`par`
+
+```vylog
+par for i < n {
+  o[i] = a[i] * b[i]
+}
+```
+
+编译成 `parfor` + `parend` 两格，中间的身体按块切给多个核。
+每个核写**自己的那一段**，所以不能有跨迭代的数据依赖。
+
+### 3.9 段
+
+```vylog
+<name requires a, b>
+  ...
+</name>
+```
+
+纯编译期的东西，只产生一张表（起始格、长度、依赖），运行时不占格。
+`-seg` 打印这张表。
+
 
 ---
 

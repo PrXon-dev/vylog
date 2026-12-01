@@ -5,6 +5,9 @@ export const TOC = [
   ['语法', '#doc-syntax'],
   ['控制流', '#doc-flow'],
   ['数组', '#doc-array'],
+  ['向量内核', '#doc-simd'],
+  ['并行', '#doc-par'],
+  ['段', '#doc-seg'],
   ['库', '#doc-lib'],
   ['I/O', '#doc-io'],
   ['性能', '#doc-perf'],
@@ -84,11 +87,31 @@ print s                         ; 60`}</Code>
 
       {/* ============ 语法 ============ */}
       <Section id="doc-syntax" title="语法" subtitle="像 JS 和 Go 的混合体，但只有整数">
+        <H2>全部关键词（37 个）</H2>
+        <P>这一节是完整清单，不是精选。每个关键词都实测过。</P>
+        <div className="grid md:grid-cols-2 gap-6 my-6">
+          <Code title="语句与运算">{`var      while    for      if
+else     then     break    continue
+print    len      cell     jump
+goto     sys      par      requires
+emit     patch`}</Code>
+          <Code title="向量内核（16 个）">{`; 归约：返回值
+sumv  dotv  minv  maxv
+
+; 逐元素：写进目标数组
+addv  am2v  mulv  axpyv
+maddv absv  matmul
+
+; 浮点 / GPU
+fsumv fdotv faddv fmulv
+fsaxpy fscalev fmaddv gsumv`}</Code>
+        </div>
+
         <H2>变量</H2>
         <P>
           用 <code className="font-mono text-foreground">var</code> 声明，必须给初值。
-          <strong className="text-foreground">声明顺序就是槽号</strong>，这直接影响性能，
-          后面「性能」一章细讲。
+          <strong className="text-foreground">声明顺序就是槽号，从 0 开始数</strong>，
+          这直接影响性能，后面「性能」一章细讲。
         </P>
         <Code>{`var x = 0                  ; 标量
 var a = u8[1000]           ; 字节数组，全零
@@ -106,7 +129,7 @@ var d = bit[1000]          ; 位数组`}</Code>
           rows={[
             ['算术', '`+` `-` `*` `/` `%`'],
             ['比较', '`==` `!=` `<` `<=` `>` `>=`'],
-            ['复合赋值', '`a += b`、`a -= b` 等'],
+            ['复合赋值', '`+=` `-=` `*=` `/=` `%=`'],
           ]}
         />
         <Code>{`var a = 100
@@ -114,6 +137,14 @@ print a / 2 + 3 * 2      ; 56（优先级正常）
 print a % 3              ; 1
 print 9 * 2, 9 / 4       ; 18 2（整除）`}</Code>
         <Output>{`  output:56 1 18 2`}</Output>
+
+        <Note kind="warn">
+          <strong className="text-foreground">比较结果不能当值用。</strong>{' '}
+          <code className="font-mono">c = a &lt; b</code> 编译不过。
+          比较只能出现在 <code className="font-mono">if</code> /{' '}
+          <code className="font-mono">while</code> / <code className="font-mono">for</code>{' '}
+          的条件位置。
+        </Note>
 
         <Note kind="bad">
           <strong className="text-foreground">没有位运算。</strong>{' '}
@@ -125,9 +156,26 @@ print 9 * 2, 9 / 4       ; 18 2（整除）`}</Code>
         </Note>
 
         <Note>
-          <strong className="text-foreground">全整数，没有浮点。</strong>{' '}
-          浮点只存在于 <code className="font-mono">fsumv</code> 那组批量内核里，
-          标量层一个都没有。
+          <strong className="text-foreground">标量没有浮点。</strong>{' '}
+          浮点只存在于 <code className="font-mono">fsumv</code> 那组批量内核里。
+        </Note>
+
+        <Note kind="bad">
+          <code className="font-mono">var x = 1.5</code>{' '}
+          <strong className="text-foreground">能编译通过、不报错</strong>，
+          但 <code className="font-mono">print x</code> 什么都不输出。
+          这是静默失败——看到输出为空，先检查标量是不是写成了小数。
+        </Note>
+
+        <H2>输出</H2>
+        <Code>{`var a = 7
+var b = 8
+print a              ; 单个值
+print a, b, a + b    ; 多个，空格分隔`}</Code>
+        <Output>{`  output:7
+  output:7 8 15`}</Output>
+        <Note kind="bad">
+          没有字符串字面量。<code className="font-mono">print "abc"</code> 编译错误。
         </Note>
       </Section>
 
@@ -196,6 +244,34 @@ print a`}</Code>
           所以要先 <code className="font-mono">t = cell(@skip)</code> 再{' '}
           <code className="font-mono">jump t</code>。
         </Note>
+
+        <H2>if ... then @label</H2>
+        <P>
+          另一种条件跳转形式：条件成立就<strong className="text-foreground">跳到标签</strong>，
+          中间的语句被跳过。不需要花括号。
+        </P>
+        <Code>{`var a = 1
+if a == 1 then @x
+print 88          ; 条件为真时，这行被跳过
+@x:
+print 99`}</Code>
+        <Output>{`  output:99`}</Output>
+        <Note kind="bad">
+          <code className="font-mono">else @label</code> 不行。
+          <code className="font-mono">else</code> 只能配花括号。
+        </Note>
+
+        <H2>goto</H2>
+        <P>
+          和 <code className="font-mono">jump</code> 不同，
+          <code className="font-mono">goto</code> 直接写标签，编译期就解析好。
+        </P>
+        <Code>{`var a = 0
+goto @end         ; 跳过中间的赋值
+a = 5
+@end:
+print a`}</Code>
+        <Output>{`  output:0`}</Output>
       </Section>
 
       {/* ============ 数组 ============ */}
@@ -247,6 +323,129 @@ print f[3], f[70], f[4]`}</Code>
           <code className="font-mono">arr = [0] * 1000</code> 这种写法不行。
           要全零数组用 <code className="font-mono">u8[1000]</code> 或{' '}
           <code className="font-mono">w[1000]</code>。
+        </Note>
+      </Section>
+
+      {/* ============ 向量内核 ============ */}
+      <Section
+        id="doc-simd"
+        title="向量内核"
+        subtitle="批量计算交给第二个核心，一格跑完整个数组"
+      >
+        <P>
+          格子擅长顺序。纯逐元素的活交给 <code className="font-mono text-foreground">batch</code>{' '}
+          核心——它用 AVX2 一次吃 4 个 64 位数。一个遍历 5 万元素的循环，
+          变成一个格子。
+        </P>
+
+        <H2>两类签名，别混</H2>
+        <Table
+          head={['类型', '签名', '结果']}
+          rows={[
+            ['归约', '`sumv(a,n)` `dotv(a,b,n)` `minv(a,n)` `maxv(a,n)`', '**返回值**'],
+            [
+              '逐元素',
+              '`addv(c,a,b,n)` `am2v` `mulv` `axpyv` `maddv` `absv(c,a,n)` `matmul`',
+              '**写进 c，不返回值**',
+            ],
+          ]}
+        />
+
+        <Note kind="warn">
+          <strong className="text-foreground">逐元素那几个不返回值。</strong>{' '}
+          写 <code className="font-mono">r = addv(c,a,b,n)</code>，
+          <code className="font-mono">r</code> 拿到的是内核留下的指针残数（垃圾值）。
+          结果要读 <code className="font-mono">c</code>。
+        </Note>
+
+        <H2>归约：返回值</H2>
+        <Code>{`var a = w[4]
+a[0]=1 a[1]=2 a[2]=3 a[3]=4
+
+print sumv(a, 4)      ; 10`}</Code>
+        <Output>{`  output:10`}</Output>
+
+        <H2>逐元素：写进目标数组</H2>
+        <Code>{`var a = w[4]
+var b = w[4]
+var c = w[4]
+a[0]=1 a[1]=2 a[2]=3 a[3]=4
+b[0]=5 b[1]=6 b[2]=7 b[3]=8
+
+var r = 4
+r = addv(c, a, b, 4)  ; c = a + b
+print c[0], c[1], c[2], c[3]`}</Code>
+        <Output>{`  output:6 8 10 12`}</Output>
+
+        <H2>完整语义表</H2>
+        <Table
+          head={['调用', '语义']}
+          rows={[
+            ['`sumv(a,n)`', '`a[0]+a[1]+…+a[n-1]`'],
+            ['`dotv(a,b,n)`', '`a · b`'],
+            ['`addv(c,a,b,n)`', '`c = a + b`'],
+            ['`am2v(c,a,b,n)`', '`c = a + b*2`（移位实现，和加法一样快）'],
+            ['`mulv(c,a,b,n)`', '`c = a * b`'],
+            ['`axpyv(c,a,b,n)`', '`c = a * b`'],
+            ['`maddv(c,a,b,n)`', '`c += a * b`'],
+            ['`absv(c,a,n)`', '`c = |a|`'],
+            ['`matmul(c,a,b,n)`', '`n×n` 方阵乘'],
+          ]}
+        />
+        <P>
+          浮点版前缀 <code className="font-mono text-foreground">f</code>：
+          <code className="font-mono">fsumv fdotv faddv fmulv fsaxpy fscalev fmaddv</code>。
+          GPU 版：<code className="font-mono">gsumv(a,n)</code>，数组 ≥ 4 MB 才走 GPU。
+        </P>
+      </Section>
+
+      {/* ============ 并行 ============ */}
+      <Section id="doc-par" title="并行" subtitle="par for —— 一条语句切成多核">
+        <P>
+          给循环加一个 <code className="font-mono text-foreground">par</code> 前缀，
+          循环体就按块切给多个核。编译成 <code className="font-mono">parfor</code> +{' '}
+          <code className="font-mono">parend</code> 两格，中间的身体分块执行。
+        </P>
+        <Code>{`var n = 8
+var i = 0
+var o = w[8]
+
+par for i < n {
+  o[i] = i * 10
+}
+
+var s = 0
+i = 0
+while i < n { s = s + o[i]  i = i + 1 }
+print s`}</Code>
+        <Output>{`  output:280`}</Output>
+        <Note kind="warn">
+          每核写<strong className="text-foreground">自己那一段</strong>，
+          所以不能有跨迭代依赖。像 <code className="font-mono">s = s + o[i]</code>{' '}
+          这种累加不能放进 <code className="font-mono">par for</code>。
+        </Note>
+      </Section>
+
+      {/* ============ 段 ============ */}
+      <Section id="doc-seg" title="段" subtitle="纯编译期的排版，运行时不占格">
+        <P>
+          段给程序分段，并声明依赖。它只产生一张表（起始格、长度、依赖），
+          <strong className="text-foreground">运行时不占一格</strong>。
+        </P>
+        <Code>{`<server requires config>
+  ...
+</server>
+
+<config>
+  ...
+</config>`}</Code>
+        <P>
+          用 <code className="font-mono text-foreground">-seg</code> 打印这张表：
+        </P>
+        <Code title="vylog.exe prog.vy -seg">{`  ---- segments ----`}</Code>
+        <Note>
+          依赖是<strong className="text-foreground">声明的</strong>，不是推导的。
+          写 <code className="font-mono">requires</code> 就是写一条能被检查的注释。
         </Note>
       </Section>
 
