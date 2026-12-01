@@ -33,3 +33,9 @@ bench_vs/result_core_cmp.json
 site/node_modules/
 site/dist/
 site/.vite/
+
+# 调试符号
+*.pdb
+*.ilk
+*.obj
+*.lib
