@@ -71,7 +71,7 @@ def one_shot(cmd, n=9):
 def vylog_jit():
     best = {}
     for c in CASES:
-        v = run([VY, "-f", f"{c}.vy"], n=9, pattern=r"kernel wall \(ns\): (\d+)")
+        v = run([VY, "-f", f"{c}.vy"], n=9, pattern=r"(?:kernel wall|elapsed) \(ns\): (\d+)")
         if v:
             best[c] = v
     return best
@@ -79,13 +79,13 @@ def vylog_jit():
 def vylog_aot():
     best = {}
     for c in CASES:
-        exe = os.path.join(ROOT, ".aot", f"bench_{c}.exe")
+        exe = os.path.join(ROOT, ".aot", f"aot_{c}.exe")
         r = subprocess.run([VY, f"-aot={exe}", f"{c}.vy"],
                            capture_output=True, text=True, cwd=HERE)
         if not os.path.exists(exe):
             print(f"  [warn] AOT build failed for {c}: {r.stdout[-200:]}")
             continue
-        v = run([exe], n=9, pattern=r"kernel wall \(ns\): (\d+)")
+        v = run([exe], n=9, pattern=r"(?:kernel wall|elapsed) \(ns\): (\d+)")
         if v:
             best[c] = v
     return best
