@@ -3273,9 +3273,28 @@ hl_stmt:
         call    hl_kw
         test    rax, rax
         jnz     .cont
+        ; sys(...) 单独成句：结果丢弃。解释器类程序（把缓冲写 stdout）
+        ; 不需要每次都 `n = sys(...)` 白占一个槽。
+        lea     r8, [kw_sys]
+        call    hl_kw
+        test    rax, rax
+        jnz     .systs
         jmp     .asg
 
 ;--------------------------- var ---------------------------
+.systs: call    hl_ws
+        cmp     byte [rsi], '('
+        jne     .badexpr
+        ; 借 hl_sysatom 分配一个临时槽当目标，用完立刻还
+        call    hl_talloc
+        mov     rdi, rax
+        mov     [g_hl_sq], rax
+        call    hl_sysatom
+        cmp     qword [g_hl_err], 0
+        jne     .out
+        call    hl_tfree
+        jmp     .out
+
 .var:   call    hl_ws
         call    hl_ident
         test    rdx, rdx
@@ -4867,6 +4886,15 @@ v_compile_hl:
         call    hl_err
         jmp     .fail
 .rsd:
+        ; ---- 归纳变量强度削减 ----
+        ; 实验结论（2025-12 实测）：收益仅 1.9%（biz 3056→2998 µs），
+        ; 但改写后的语义证明成本很高（回边改指后，循环体内其他读 a 的
+        ; 位置会读到未经初始化的值，biz 直接挂死）。收益抵不上风险，
+        ; 默认关闭，保留实现供 -str 开关启用。
+        cmp     qword [g_opt_str_on], 0
+        je      .nostr
+        call    hl_str
+.nostr:
         ; ---- 扁平优化遍：对成形后的格子表做窥孔收缩 + 压实 + 重编号 ----
         call    hl_opt
         ; cell() 在编译期抓到的是压实前的格号。压实会重编号，
@@ -5285,6 +5313,34 @@ v_phase_hl:
         mov     [g_hl_q0], rax
         call    v_qpc
         mov     [g_hl_qc], rax          ; 编译起点，供「编译耗时」单独报
+
+        ; ---- -dumpimg=：导出一份引擎中立的镜像就退出 ----
+        ; 放在这里而不是更早：此刻 scratch 已清零、格子表已压实，
+        ; 导出的是「程序即将开始执行第一格」这个精确状态。
+        ; 放在 JIT 之前：镜像里只应是格子，不该混进任何机器码。
+        cmp     qword [g_img_on], 0
+        je      .noimg
+        lea     rcx, [g_img_path]
+        call    v_dump_image
+        test    rax, rax
+        jz      .imgbad
+        lea     rcx, [s_img_ok]
+        call    v_puts
+        lea     rcx, [s_img_path]
+        call    v_puts
+        lea     rcx, [g_img_path]
+        call    v_puts
+        lea     rcx, [s_nl]
+        call    v_puts
+        xor     ecx, ecx
+        call    [k_ExitProcess]
+.imgbad:
+        lea     rcx, [s_img_bad]
+        call    v_puts
+        mov     ecx, 5
+        call    [k_ExitProcess]
+.noimg:
+
         ; -prof：在尝试特化之前就把计数桩装上。
         ; 安装本身会置 g_nocomp=1，所以 JIT 不会抢跑。
         ; 往后放就没用了：那时格子已经被编成原生码，
@@ -5423,8 +5479,21 @@ v_phase_hl:
 .hotresume:
         mov     rdx, 2000000000
         sub     rdx, [g_hot_steps]
+        jbe     .budgetgone             ; 已用尽（或下溢）：不能再续期
         mov     r8, rbx
         jmp     .hotloop
+
+; 预算用尽：不能让它变成无限预算。
+;
+; 旧代码是裸的 `mov rdx,2e9 / sub rdx,[g_hot_steps]`。一旦累计步数超过
+; 20 亿，减法借位得到一个接近 2^64 的值，v_walk 的
+; `test r13,r13 / jnz` 就把它当成「有限但极大」的预算，
+; 于是热循环无限续期——死循环永远停不下来（实测 timeout 只能杀进程）。
+.budgetgone:
+        xor     eax, eax                ; stop reason 0 = 预算耗尽
+        mov     rcx, [g_hot_cur]
+        mov     rdx, [g_hot_steps]
+        jmp     .walkdone
 
 .hothalt:
         mov     rcx, [rax+S_HALTAT*8]
@@ -5439,6 +5508,7 @@ v_phase_hl:
         mov     rcx, [g_hot_cur]
         mov     rdx, 2000000000
         sub     rdx, [g_hot_steps]
+        jbe     .budgetgone             ; 同上：禁止下溢成无限预算
         mov     r8, rbx
         jmp     .hotloop
 

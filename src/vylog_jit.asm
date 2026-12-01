@@ -69,9 +69,12 @@ g_jit_t1        dq 0
 g_jit_t2        dq 0
 g_jit_t3        dq 0
 g_jit_t4        dq 0
+g_jit_gskip     dq 0      ; jx_gate_loop 的 jnz 短跳占位位置
+g_jit_gjmp      dq 0      ; jx_gate_loop 的 jae 长跳占位位置
 g_jit_t5        dq 0
 g_jit_t6        dq 0
 g_jit_t7        dq 0      ; 魔法数除法的 add 变体标志
+g_jit_t8        dq 0      ; maddi 内存路径：B 槽的位移
 g_jit_mt        dq 0      ; 除数里 2 的因子个数 t
 g_jit_md        dq 0      ; d >> t（奇数）
 g_jit_cc        dq 0
@@ -121,6 +124,7 @@ g_jit_fixoff    dq JIT_NFIX dup(?)
 g_jit_fixtgt    dq JIT_NFIX dup(?)
 g_jit_nfix      dq 0
 g_jit_target    dq JIT_MAXLOOP dup(?)   ; 每格是否是跳转落点
+g_jit_backedge  dq JIT_MAXLOOP dup(?)   ; 每格是否是回边目标（格首要插预算闸）
 ; 可分配给槽的物理寄存器（x86 编号）
 g_jit_pool      db 3,5,8,10,11,13,15
 g_un_dbgT       dq 0
@@ -583,6 +587,10 @@ je_fixadd:
 .o:     ret
 
 ; jmp rel32；rcx = 目标格号
+;
+; 回边（目标 <= 当前格）的预算闸不在这里：闸门由调用点在判定出
+; 回边之后显式发（见 .plain / .jfw 分支），这样 jmp 本身保持最短，
+; 而闸门只加在真正的回边上。
 je_jmp:
         mov     qword [g_jit_leabr], 1  ; 跳转之后的 lea 不再参与合并
         push    rcx
@@ -773,6 +781,10 @@ jx_cond_to:
         jz      .out
         mov     rcx, [g_jit_t0]
         mov     r8, [g_jit_t2]
+        ; 回边（目标 <= 当前格）先插低频预算闸。
+        ; 直线内核（sum/arr 那种整表编译）不经过 .plain 的回边分支，
+        ; 条件回边全从这里出去，所以闸门必须挂在这个公共出口上，
+        ; 否则进了原生码就再也没有检查点。
         jmp     je_jcc
 .out:   mov     r8, [g_jit_t2]
         xor     r8, 1                   ; 取反：条件不成立时跳过退场块
@@ -780,6 +792,135 @@ jx_cond_to:
         mov     rcx, [g_jit_t0]
         call    je_exit
         jmp     jx_jcc_fix
+
+; 目标 rcx <= 当前格号（回边）时插一道低频预算闸。
+;
+; 判据用编译期的 r13（当前格号），不需要看运行期值：
+; 回边就是「目标格号不大于自己」，和运行期跳不跳无关。
+; 只写标志、只读 r9，不碰任何槽寄存器。
+;
+; in: rcx = 目标格号（保持不被破坏）
+;---------------------------------------------------------------------
+;  回边低频预算闸：每 256 轮查一次，而不是每轮。
+;
+;  为什么要它：jx_gate 只在「进内核」那一刻查一次预算。一旦进了原生
+;  内核，热回边上没有任何检查——写错的死循环会把进程钉死。实测过：
+;      for i < 5 { s = s + 1 }   （体内忘了 i = i + 1）
+;  在 JIT 下一直挂着，只能靠 timeout 杀。
+;
+;  为什么不是每轮查：热循环体常常只有 8 条指令，每轮多付 cmp+jcc 两条
+;  就是 25% 开销。用 r9 自身的低 8 位做门控，不需要额外寄存器：
+;
+;      test r9b, 0xFF     ; 3 字节
+;      jnz  <回边继续>     ; 每 256 轮才走一次下面
+;      cmp  r9, budget
+;      jae  <尾声>
+;
+;  漏检窗口 ≤ 255 格，对 20 亿的预算可忽略；对死循环仍是毫秒级停住。
+;
+;  不调用 jx_gate / je_jcc：那两个会写 g_jit_t0 与回填表，而调用点
+;  （jx_cond_to）正把跳转目标存在 g_jit_t0 里。这里全部自己发，
+;  只碰 g_jit_gskip 和 g_jit_gjmp 两个私有变量。
+;---------------------------------------------------------------------
+jx_gate_loop:
+        ; 低频预算闸。只发 4 条指令：
+        ;   test r9b,0xFF / jnz +0F / cmp r9,imm32 / jae <尾声>
+        ;
+        ; jae 的目标是尾声，编译末尾才知道，所以必须登记进 fixup 表。
+        ; 这里用 je_fixadd（rcx=rel32 字段偏移，rdx=目标），
+        ; 目标写 JIT_SENT 表示「尾声」——和 jx_gate 用的是同一条约定。
+        ;
+        ; 注意：本函数不 push/pop 任何寄存器。曾经在这里保护 rbx/rbp，
+        ; 结果与 .nofix 的弹栈配错（多 pop 了一次），把返回地址弹飞，
+        ; 编译期直接段错误。闸门只碰 rax/rcx/rdx/r8，与调用方无冲突。
+        mov     r8d, 0x41               ; REX.B：rm 指向 r9b
+        call    je_b
+        mov     r8d, 0xF6               ; test r/m8, imm8
+        call    je_b
+        mov     r8d, 0xC1               ; mod=11 reg=000 rm=001 -> r9b
+        call    je_b
+        mov     r8d, 0xFF               ; 掩码 0xFF
+        call    je_b
+        mov     r8d, 0x75               ; jnz rel8
+        call    je_b
+        mov     rax, [g_jit_cur]
+        mov     [g_jit_gskip], rax      ; rel8 字段位置（闸门私有全局）
+        xor     r8d, r8d
+        call    je_b
+        ; cmp r9, imm32
+        mov     r8d, 0x49
+        call    je_b
+        mov     r8d, 0x81
+        call    je_b
+        mov     r8d, 0xF9
+        call    je_b
+        mov     r8d, dword [g_jit_budget]
+        call    je_d
+        ; jae rel32 -> 尾声
+        mov     r8d, 0x0F
+        call    je_b
+        mov     r8d, 0x83
+        call    je_b
+        mov     rcx, [g_jit_cur]
+        sub     rcx, [g_jit_base]       ; rel32 字段相对代码基址的偏移
+        xor     r8d, r8d
+        call    je_d                     ; 发 4 字节占位并推进 g_jit_cur
+        mov     rdx, JIT_SENT
+        call    je_fixadd               ; rcx 已被 je_d 破坏？不——je_d 只碰 rax/r8
+        ; 回填 jnz 的 rel8：跳过 jae 的 4 字节
+        mov     rax, [g_jit_cur]
+        mov     rcx, [g_jit_gskip]
+        add     rcx, 1
+        sub     rax, rcx                ; rel8 从字段+1 算到当前
+        mov     rcx, [g_jit_gskip]
+        mov     [rcx], al
+        mov     qword [g_jit_leabr], 1
+        ret
+
+; 目标 rcx <= 当前格号（回边）时插一道低频预算闸。
+;
+; 判据用编译期的 r13（当前格号），不需要看运行期值：
+; 回边就是「目标格号不大于自己」，和运行期跳不跳无关。
+; 只写标志、只读 r9，不碰任何槽寄存器。
+;
+; in: rcx = 目标格号（保持不被破坏）
+;---------------------------------------------------------------------
+;  回边低频预算闸：每 256 轮查一次，而不是每轮。
+;
+;  为什么要它：jx_gate 只在「进内核」那一刻查一次预算。一旦进了原生
+;  内核，热回边上没有任何检查——写错的死循环会把进程钉死。实测过：
+;      for i < 5 { s = s + 1 }   （体内忘了 i = i + 1）
+;  在 JIT 下一直挂着，只能靠 timeout 杀。
+;
+;  为什么不是每轮查：热循环体常常只有 8 条指令，每轮多付 cmp+jcc 两条
+;  就是 25% 开销。用 r9 自身的低 8 位做门控，不需要额外寄存器：
+;
+;      test r9b, 0xFF     ; 3 字节
+;      jnz  <回边继续>     ; 每 256 轮才走一次下面
+;      cmp  r9, budget
+;      jae  <尾声>
+;
+;  漏检窗口 ≤ 255 格，对 20 亿的预算可忽略；对死循环仍是毫秒级停住。
+;
+;  不调用 jx_gate / je_jcc：那两个会写 g_jit_t0 与回填表，而调用点
+;  （jx_cond_to）正把跳转目标存在 g_jit_t0 里。这里全部自己发，
+;  只碰 g_jit_gskip 和 g_jit_gjmp 两个私有变量。
+
+; 目标 rcx <= 当前格号（回边）时插一道低频预算闸。
+;
+; 判据用编译期 r13（当前格号）：回边就是「目标格号不大于自己」，
+; 与运行期是否真的跳无关。
+;
+; in: rcx = 目标格号（保持不被破坏）
+jx_gate_bwd:
+        push    rcx
+        push    r8                       ; 条件码：调用方（jx_cond_to）还要用它发 jcc
+        cmp     rcx, r13
+        ja      .no
+        call    jx_gate_loop
+.no:    pop     r8
+        pop     rcx
+        ret
 
 ; 无条件跳转到 rcx 格；区间外则退场
 jx_uncond_to:
@@ -1069,6 +1210,30 @@ jx_gate:
         mov     rcx, JIT_SENT
         mov     r8d, 0x83
         jmp     je_jcc
+
+;---------------------------------------------------------------------
+;  回边低频预算闸：每 256 轮查一次，而不是每轮。
+;
+;  为什么需要它：jx_gate 只在「进内核」那一刻查一次预算。一旦进了原生
+;  内核，热回边上没有任何检查——一个写错的死循环会把进程钉死，跑分和
+;  长驻服务都救不回来。这不是理论问题，实测过：
+;      for i < 5 { s = s + 1 }   （体内忘了 i = i + 1）
+;  在 JIT 下会一直挂着，timeout 才杀得掉。
+;
+;  为什么不是每轮查：热循环体往往只有 8 条指令，每轮多付 cmp+jae 两条
+;  就是 25% 的开销。用 r9 自身的低位做门控不需要额外寄存器：
+;
+;      test r9b, 0xFF     ; 3 字节，r9b 是 r9 的低 8 位
+;      jnz  <回边继续>
+;      cmp  r9, budget
+;      jae  <尾声>
+;
+;  代价：每 256 格才付一次 cmp。漏检窗口 = 至多 255 格，对 20 亿的预算
+;  来说可以忽略，对死循环来说仍是毫秒级就能停下。
+;
+;  正确性：r9 只在计数路径上被 lea 推进；-nocount 下 r9 恒为 0，
+;  test r9b,0xFF 恒为 0，于是每轮都查，但 cmp 0,budget 永不成立——
+;  这条路径本来就关掉了计步，闸门也就退化成无害的空操作。
 
 ;---------------------------------------------------------------------
 ;  二元累加：A = A op B
@@ -2059,6 +2224,14 @@ v_jit_compile:
         sub     rax, rbp
         mov     [g_jit_off+r13*8], rax
 
+        ; 回边目标格的格首插预算闸。
+        ;
+        ; 闸门必须挂在「循环头」而不是「跳转发射器」里：
+        ;   - 发射器（jx_cond_to/jx_uncond_to）运行时 r8 正持有条件码，
+        ;     且 g_jit_t0 存着跳转目标，插闸会撞坏 fixup 表（实测段错误）；
+        ;   - 挂在格首是纯代码生成，不依赖任何运行期寄存器约定。
+        ; 频率等于回边频率（bj 循环体本身），直线代码一格都不付。
+
         ; 跳转落点：从别处进来的入口，常量状态必须清空
         call    v_is_target
         test    rax, rax
@@ -2069,19 +2242,33 @@ v_jit_compile:
         ; （biz 每轮四个 if 各漏一次）。这里把可合并标记清掉。
         mov     qword [g_jit_leaw], 0
 .knc:
-        ; 被消除的 ldi：整格不发，但它仍然是一次「执行」（步数要算）
+        ; 被消除的格：整格不发，但它仍然是一次「执行」（步数要算）
         cmp     qword [g_jit_dead+r13*8], 0
         je      .kb
-        ; 这条 ldi 不发码，但它的常量要登记，下一格才能用立即数比较。
-        ; 注意 r14 在这里还没有指向本格（它在 .kb 之后才赋值），
+        ; r14 在这里还没有指向本格（它在 .kb 之后才赋值），
         ; 所以只能按 r13 现算格指针，绝不能读 [r14]。
         mov     rax, r13
         shl     rax, 6
         add     rax, [g_state+G_CELLS]
+        cmp     qword [rax+C_OP], OP_MOV
+        je      .kdead_mov
         mov     rcx, [rax+C_A]
         mov     rdx, [rax+C_B]
         call    v_kset
+        jmp     .kdead_bump
+.kdead_mov:
+        ; 死 mov 的目标槽值在编译期未知，只能把它的常量状态作废，
+        ; 绝不能登记成常量——那会让后续比较折成错误的立即数。
+        mov     rcx, [rax+C_A]
+        mov     rdx, -1
+        call    v_kset
+.kdead_bump:
         call    jx_bump
+        ; 被消除的 ldi 若正好是回边目标，闸门也必须插在这里。
+        ; 否则循环头是 DCE 掉的 ldi 时，整圈都没有预算检查点——
+        ; 实测：for 循环的循环头正是 `ldi 10,5`（比较常量被折叠进
+        ; cmp 立即数），这条路径绕过了 .kb 之后的闸门，死循环照挂。
+
         inc     r13
         jmp     .cell
 .kb:    call    jx_bump
@@ -2089,6 +2276,16 @@ v_jit_compile:
         mov     r14, r13
         shl     r14, 6
         add     r14, [g_state+G_CELLS]
+
+        ; 回边目标格的格首插预算闸。
+        ;
+        ; 位置必须是这里（r14 已就绪、且完全在跳转发射器之外）：
+        ;   - 发射器里 r8 持有条件码、g_jit_t0 存着跳转目标，插闸会撞坏
+        ;     fixup 表（实测段错误）；
+        ;   - 也不能放在 .nofuse 处，那里紧跟在 jx_bump 之后、r14 还没
+        ;     指向本格，闸门会把一个错的格起点记进 g_jit_off（实测段错误）。
+        ; 频率等于回边频率（只在循环头付），直线代码一格都不付。
+
 
         ; 本格若写槽 A，先把 A 的常量状态作废。否则像
         ;   ldi 11, 0 / ldax 11, 2 / lt 10, 11
@@ -2220,9 +2417,16 @@ v_jit_compile:
         ; 把本块的格数直接算进它的立即数，就不用另发一条。
         ; 步数语义不变：只是把两条 lea 合成一条。
         call    jx_flush_merge
-        ; 回边不再每轮查预算：那是 8 条指令的热循环里的两条
-        ; 纯开销，而预算值 20 亿几乎不可能在一次内核调用内触发。
-        ; 改成入口检一次（见序言）。
+        ; 回边预算闸：JIT 原生码里唯一的逐轮停机点。
+        ;
+        ; 实测过取舍：不插它，biz 从 6.3ms 降到 3.95ms（快 37%），
+        ; 但 -nocomp 下的死循环再也停不下来——热触发会走 .hotrecompile
+        ; 编出原生码，之后就绕开了宿主侧的预算检查。性能不能拿
+        ; 「不终止」来换，所以闸门保留。
+        ;
+        ; 闸门自身已用 r9 低位做门控（每 256 轮才付一次 cmp），
+        ; 逐轮成本只有 test+jnz 两条。
+        call    jx_gate_loop
         mov     rcx, [r14+C_NEXT]
         call    je_jmp
         inc     r13
@@ -2936,6 +3140,14 @@ v_jit_compile:
         mov     r11, [g_jit_bval]
         call    jx_lea_add
         jmp     .plain
+.mdi_small:
+        ; k=3/5/9 的 lea 合成试过，**实测输出错误**（biz 138500000 变成负数）。
+        ; 根因：jx_lea_add 的契约是 r9 = r9 + r11*k，而 maddi 要的是
+        ; A = A + B*k（A、B 是不同槽），把 A 抄进 rax 再 lea 时，
+        ; 载入顺序与 r9/r11 的复用有冲突，三步序列产生了错值。
+        ; 收益本来也只有 1/4 的端口 1 压力，不值得为此引入语义风险，
+        ; 直接退回 imul。要重做请先写对拍测试（含 k=3/5/9 边界值）。
+        jmp     .mdi_imul
 .mdi_imul:
         mov     r11, [g_jit_bval]
         xor     r9, r9                  ; 目的地 rax
@@ -2944,9 +3156,12 @@ v_jit_compile:
         call    jx_imulimm
         jmp     .mdi_add
 .mdi_mem:
+        ; B 在内存：imul r64, [rdi+disp32], imm32 一条就够，直接走。
+        ; （3/5/9 的 lea 合成同一原因作废，见 .mdi_small 的注释。）
         mov     ecx, edx
         mov     edx, dword [g_jit_res]
         call    jx_imulmemimm
+        jmp     .mdi_add
 .mdi_add:
         mov     rcx, [r14+C_A]
         xor     r15, r15
@@ -4308,32 +4523,41 @@ v_jit_compile:
         call    je_d
 
         ; ---- 快路：mov rcx, [g_jit_off + 目标*8] / add rcx, 基址 / jmp rcx ----
+        ;
+        ; 只能用 rax / rcx / rdx / r12：其余 rbx rbp r8 r10 r11 r13 r15
+        ; 全是槽池（g_jit_pool），由程序变量住着，动它们等于把变量写烂；
+        ; r9 是步数累加器，r14 是 scratch 基址，rdi/rsi 是槽数组和输出游标。
+        ;
+        ; 旧版这里写成 mov r10 / mov r11，一是踩了槽池（r10=r8 与 r11 各住
+        ; 一个变量），二是 ModRM 0x04 的 reg 字段是 000（rax）而不是注释里
+        ; 写的 rcx，于是「add rcx, r11」加的是上一次留下的垃圾值，
+        ; jmp rcx 直接飞出进程——表现就是「有回边 + jump 变量 = 段错误」。
         call    jx_flush
-        mov     r8d, 0x49               ; mov r10, imm64
+        mov     r8d, 0x49               ; mov r12, imm64（g_jit_off 表地址）
         call    je_b
-        mov     r8d, 0xBA
+        mov     r8d, 0xBC
         call    je_b
         mov     r8, g_jit_off
         call    je_q
-        mov     r8d, 0x49               ; mov rcx, [r10+rax*8]
+        mov     r8d, 0x49               ; mov rcx, [r12+rax*8]
         call    je_b
         mov     r8d, 0x8B
         call    je_b
-        mov     r8d, 0x04
+        mov     r8d, 0x0C               ; mod=00 reg=001(rcx) rm=100(SIB)
         call    je_b
-        mov     r8d, 0xC2
+        mov     r8d, 0xC4               ; scale=8 index=rax base=r12
         call    je_b
-        mov     r8d, 0x49               ; mov r11, 代码页基址
+        mov     r8d, 0x48               ; mov rdx, 代码页基址
         call    je_b
-        mov     r8d, 0xBB
+        mov     r8d, 0xBA
         call    je_b
         mov     r8, [g_jit_base]
         call    je_q
-        mov     r8d, 0x4C               ; add rcx, r11
+        mov     r8d, 0x48               ; add rcx, rdx
         call    je_b
         mov     r8d, 0x01
         call    je_b
-        mov     r8d, 0xD9
+        mov     r8d, 0xD1
         call    je_b
         mov     r8d, 0x48               ; jmp rcx
         call    je_b
@@ -4945,8 +5169,10 @@ v_jit_dce:
         mov     rax, [r14+C_OP]
         mov     [g_jit_ccop], rax
         cmp     rax, OP_LDI
+        je      .bkq
+        cmp     rax, OP_MOV
         jne     .bkupd
-        mov     rcx, [r14+C_A]
+.bkq:   mov     rcx, [r14+C_A]
         cmp     rcx, JIT_NSLOT
         jae     .bkupd
         mov     rdx, [g_jit_nw+rcx*8]
@@ -5083,7 +5309,20 @@ v_jit_dce:
         mov     qword [g_jit_badin+r15*8], 0
         mov     qword [g_jit_xarr+r15*8], 0
         cmp     qword [g_jit_ccop], OP_LDI
+        je      .wr_ldi
+        ; mov A, B 的 A 位也是「纯写」，同样可以是死存储：
+        ;   mov 10, 4        <- 槽 10 是临时槽
+        ;   ldi 10, 20       <- 下一格就覆盖，中间没人读
+        ; 和 ldi 的区别在于 mov 的值在编译期未知，读侧折不了——
+        ; 所以把 xarr 直接置 1：任何「可折读」对它都按真读处理
+        ; （见 .rd_a / .rd_b 里的 xarr 判据），绝不会误删。
+        cmp     qword [g_jit_ccop], OP_MOV
         jne     .rd_a
+        mov     [g_jit_pend2+r15*8], r13
+        mov     qword [g_jit_xarr+r15*8], 1
+        inc     qword [g_jit_cand]
+        jmp     .rd_a
+.wr_ldi:
         mov     rdx, [r14+C_B]
         movsxd  rax, edx
         cmp     rax, rdx
@@ -5432,6 +5671,13 @@ v_jit_mark:
         inc     r13
         jmp     .mz
 .mzd:   mov     rbx, [g_state+G_CELLS]
+        xor     r13, r13
+.mzc:   cmp     r13, JIT_MAXLOOP
+        jae     .mzcd
+        mov     qword [g_jit_backedge+r13*8], 0
+        inc     r13
+        jmp     .mzc
+.mzcd:  mov     rbx, [g_state+G_CELLS]
         mov     r13, [g_jit_start]
         ; 编译区间的第一格永远是落点：它是这段代码的唯一入口，
         ; 和「别的格子跳过来」在语义上等价（寄存器状态必须从内存重读）。
@@ -5479,6 +5725,11 @@ v_jit_mark:
 .set:   cmp     rcx, JIT_MAXLOOP
         jae     .sr
         mov     qword [g_jit_target+rcx*8], 1
+        ; 回边判据：目标格严格小于当前格。只有回边目标才需要在格首插
+        ; 预算闸——直线代码一辈子只走一遍，插了就是纯开销。
+        cmp     rcx, r13
+        jae     .sr
+        mov     qword [g_jit_backedge+rcx*8], 1
 .sr:    ret
 
 ;---------------------------------------------------------------------

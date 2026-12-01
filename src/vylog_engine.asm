@@ -891,6 +891,9 @@ SYS_CLOSESOCK  = 7
 ;  10 fwrite(fh, buf, len)-> 写出的字节数
 ;  11 fclose(fh)         -> 0
 ;  12 fsize(fh)          -> 文件字节数
+;  13 write(buf, len, 0) -> 把 scratch 缓冲原样写到 stdout，返回字节数
+;     一格顶替 printf：解释器类程序先把字节拼在 u8[] 里再吐出去，
+;     没有这条就只能 print 整数，字符串无处可走。
 ;
 ;  故意不给 seek：格子模型是顺序扫描器，而所有催生这组调用的场景
 ;  （读进来、过滤、写回去）都是往前走。有了 seek，程序就能四处乱跳，
@@ -901,7 +904,11 @@ SYS_FREAD      = 9
 SYS_FWRITE     = 10
 SYS_FCLOSE     = 11
 SYS_FSIZE      = 12
-SYS_COUNT      = 13
+SYS_WRITE      = 13
+SYS_EPRINT     = 14      ; 把 scratch 缓冲写到 stderr，返回字节数
+SYS_FREMOVE    = 15      ; 删文件
+SYS_FRENAME    = 16      ; 重命名/移动
+SYS_COUNT      = 17
 
 
 h_sys:
@@ -958,6 +965,14 @@ h_sys:
         je      .fclose
         cmp     rax, SYS_FSIZE
         je      .fsize
+        cmp     rax, SYS_WRITE
+        je      .swrite
+        cmp     rax, SYS_EPRINT
+        je      .swritee
+        cmp     rax, SYS_FREMOVE
+        je      .fremove
+        cmp     rax, SYS_FRENAME
+        je      .frename
         jmp     .bufop
 
 .wsa:   mov     ecx, 0x202              ; version 2.2
@@ -1022,16 +1037,41 @@ h_sys:
         mov     r10, GENERIC_WRITE_
         mov     r11d, CREATE_ALWAYS_
 .fopenr:
+        mov     [rsp+0x38], r8          ; 保住 mode —— 下面 mov r8d,1 会盖掉它
         mov     edx, r10d               ; dwDesiredAccess
         mov     r8d, 1                  ; FILE_SHARE_READ
         xor     r9d, r9d                ; no security
+        ; mode: 0 = 读（必须存在），1 = 覆写（截断），2 = 追加（不截断）
+        ; mode=2 以前会落进 CREATE_ALWAYS 而静默清空文件，那是最危险的
+        ; 一个坑：程序以为自己只是"接着写"，实际把历史全删了。
+        cmp     qword [rsp+0x38], 2
+        jne     .fopen_plain
+        ; 追加：以「打开或创建」的方式拿到句柄，再把文件指针挪到尾部。
+        ; 不用 FILE_APPEND_DATA（那是另一种访问掩码，和 fwrite 的
+        ; 现有路径不兼容），挪指针更简单，也复用同一套写入代码。
+        mov     r10d, GENERIC_READ_ or GENERIC_WRITE_
+        mov     edx, r10d
+        mov     r11d, OPEN_ALWAYS_
+.fopen_plain:
         mov     [rsp+0x20], r11         ; dwCreationDisposition
         mov     qword [rsp+0x28], FILE_ATTR_NORMAL
         mov     qword [rsp+0x30], 0
         call    [k_CreateFileA]
         cmp     rax, -1
-        jne     .done
-        jmp     .done                   ; 失败就是 -1，原样回给程序
+        je      .done                   ; 失败原样回 -1
+        ; 追加模式：SetFilePointer(fh, 0, NULL, FILE_END)
+        push    rax
+        mov     r10, rax
+        cmp     qword [rsp+0x40], 2     ; push 之后 rsp 少了 8，mode 在 0x38+8
+        jne     .fopen_done2
+        mov     rcx, r10
+        xor     edx, edx
+        xor     r8d, r8d
+        mov     r9d, FILE_END_
+        call    [k_SetFilePointer]
+.fopen_done2:
+        pop     rax
+        jmp     .done
 
 .fread: ; rcx = fh, rdx = buf word, r8 = len
         mov     rax, rdx
@@ -1067,6 +1107,53 @@ h_sys:
 .fsize: ; GetFileSize 只回低 32 位；>4GB 的文件这个数不完整，够用
         xor     edx, edx
         call    [k_GetFileSize]
+        jmp     .done
+.swrite: ; rcx = buf word, rdx = len -> 原样写 stdout
+        mov     rax, rcx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     r8, rdx
+        mov     rdx, rax
+        mov     rcx, [g_state+G_STDOUT]
+        lea     r9, [g_state+G_IOB]
+        mov     qword [rsp+0x20], 0
+        call    [k_WriteFile]
+        test    rax, rax
+        jz      .iozero
+        mov     eax, dword [g_state+G_IOB]
+        jmp     .done
+.swritee: ; 同上，但走 stderr —— 诊断信息不该混进 stdout 的数据流
+        mov     rax, rcx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     r8, rdx
+        mov     rdx, rax
+        mov     rcx, [g_state+G_STDERR]
+        lea     r9, [g_state+G_IOB]
+        mov     qword [rsp+0x20], 0
+        call    [k_WriteFile]
+        test    rax, rax
+        jz      .iozero
+        mov     eax, dword [g_state+G_IOB]
+        jmp     .done
+.fremove: ; rcx = path word. 成功返回 1，失败 0
+        mov     rax, rcx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     rcx, rax
+        call    [k_DeleteFileA]
+        jmp     .done
+.frename: ; rcx = 旧路径 word, rdx = 新路径 word. 成功 1，失败 0
+        mov     rax, rcx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     r10, rax
+        mov     rax, rdx
+        shl     rax, 3
+        add     rax, [rbp+TC_MEM]
+        mov     rcx, r10
+        mov     rdx, rax
+        call    [k_MoveFileA]
         jmp     .done
 .done:  mov     rcx, [rdi+C_A]          ; rdx/rcx are dead by now; rdi is
         mov     [rbx+rcx*8], rax        ; nonvolatile under Win64, so the

@@ -147,6 +147,8 @@ v_phase_single:
         mov     rax, [g_state+G_OUTBUF]
         mov     [rbx+TC_OUT], rax
         mov     [rbx+TC_OUTN], rax
+        mov     rax, [g_state+G_STDOUT]
+        mov     [rbx+TC_OUTH], rax
         mov     rax, [g_state+G_INPUT]
         mov     [rbx+TC_IN], rax
         mov     rax, [g_hist]

@@ -63,6 +63,25 @@ AOT_H_SIZE  = 56
 AOT_MAXCODE = 32768
 
 ;---------------------------------------------------------------------
+;  -dumpimg=NAME  导出「引擎中立的格子镜像」
+;
+;  目的只有一个：让另一个执行引擎（src/c/vylog_c.c）跑**同一份**程序。
+;  没有这一步，任何「汇编引擎 vs C 引擎」的对比都是两个不同前端在比，
+;  说明不了引擎质量。
+;
+;  镜像只含运行期状态，不含任何机器码：
+;
+;      +0   magic 'VYIM'      +8   n_cells
+;      +16  n_slots           +24  mem_bytes（程序可见内存字节数）
+;      +32  entry（=0）       +40  reserved
+;      +64  格子表 n_cells*64
+;      ..   程序可见内存 mem_bytes
+;
+;  格子表原样搬，字段位置与运行期完全一致，C 引擎不需要任何转换。
+;---------------------------------------------------------------------
+VYIM_MAGIC  = 'VYIM'
+
+;---------------------------------------------------------------------
 ;  -aot=NAME  解析（预扫阶段，早于 v_cmdline）
 ;---------------------------------------------------------------------
 v_aot_parse:
@@ -107,7 +126,58 @@ v_aot_parse:
         ret
 
 ;---------------------------------------------------------------------
-;  -fast 显式选择快速编译模式（默认就是它，只为把意图写明）
+;  -dumpimg=NAME 解析（与 -aot= 同一次预扫，避免二次扫命令行）
+;
+;  与 C 引擎对比的公平性依赖这一步：两边必须吃同一份格子表。
+;---------------------------------------------------------------------
+v_img_parse:
+        push    rsi
+        push    rdi
+        push    rbx
+        push    r12
+        sub     rsp, 0x28
+        call    [k_GetCommandLineA]
+        mov     rsi, rax
+.find:  movzx   eax, byte [rsi]
+        test    al, al
+        jz      .out
+        cmp     al, '-'
+        jne     .next
+        mov     eax, dword [rsi]
+        or      eax, 20202020h
+        cmp     eax, '-dum'
+        jne     .next
+        mov     eax, dword [rsi+4]
+        or      eax, 20202020h
+        cmp     eax, 'pimg'
+        jne     .next
+        cmp     byte [rsi+8], '='
+        jne     .next
+        mov     qword [g_img_on], 1
+        lea     rdi, [g_img_path]
+        lea     rsi, [rsi+9]
+.cp:    movzx   eax, byte [rsi]
+        test    al, al
+        jz      .cpd
+        cmp     al, ' '
+        je      .cpd
+        cmp     al, 9
+        je      .cpd
+        mov     [rdi], al
+        inc     rdi
+        inc     rsi
+        jmp     .cp
+.cpd:   mov     byte [rdi], 0
+        jmp     .out
+.next:  inc     rsi
+        jmp     .find
+.out:   add     rsp, 0x28
+        pop     r12
+        pop     rbx
+        pop     rdi
+        pop     rsi
+        ret
+
 ;  -aot=  排除它：两者同时给时以后者为准
 ;---------------------------------------------------------------------
 v_fast_parse:
@@ -1145,6 +1215,153 @@ v_aot_boot:
         ret
 
 ;=====================================================================
+;  导出引擎中立的格子镜像（-dumpimg=NAME）
+;
+;  没有这一步，任何「FASM 引擎 vs C 引擎」的对比都是两个不同前端在比，
+;  只能说明谁的代码生成更好，说明不了**执行引擎**的质量。
+;
+;  镜像是运行期的完整可重放状态：
+;    头 64 字节 + 格子表 n*64 + 程序可见内存 SCRATCH_W*8
+;  格子字段原样搬，C 引擎零转换即可执行。
+;
+;  为什么连内存一起导出：数组字面量是程序自己在启动时用 ldi/sta 写进去
+;  的，scratch 起手全 0。导出之后，C 引擎从同一个零状态开始走同一批格子，
+;  两边到达的每一步状态都必须逐位相同——这也是它的校验价值。
+;=====================================================================
+;  rcx = 路径（NUL 结尾）-> rax = 1 成功 / 0 失败
+;=====================================================================
+v_dump_image:
+        push    rbx
+        push    rbp
+        push    rsi
+        push    rdi
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x48
+
+        mov     r15, rcx                ; 路径
+
+        ; ---- 总长度：头 + 格子 + 内存 ----
+        ; 程序可见内存只导出「水位以上不留空」的那一截。scratch 起手全 0，
+        ; 数组字面量是程序自己写进去的，所以 [水位, SCRATCH_W) 必然是 0——
+        ; 导出它是白占 32 MB 文件。C 引擎把那截当 0 即可，两边状态仍然等价。
+        mov     r12, [g_hl_n]           ; 格数
+        mov     r13, [g_hl_word]        ; 内存水位（字）
+        shl     r13, 3                  ; -> 字节
+        ; 至少留 4 KB，避免空程序导出 0 字节内存段
+        cmp     r13, 4096
+        jae     .memok
+        mov     r13, 4096
+.memok:
+        cmp     r13, SCRATCH_W*8
+        jbe     .memcap
+        mov     r13, SCRATCH_W*8
+.memcap:
+        mov     rax, r12
+        shl     rax, 6
+        lea     r14, [rax+64]           ; 头 + 格子
+        add     r14, r13                ; + 内存
+
+        mov     rcx, r14
+        call    v_alloc_rw
+        test    rax, rax
+        jz      .fail
+        mov     rbx, rax                ; 镜像缓冲
+
+        ; ---- 头 ----
+        mov     dword [rbx], 'VYIM'
+        mov     dword [rbx+4], 1        ; 版本
+        mov     [rbx+8], r12            ; n_cells
+        mov     qword [rbx+16], NSLOT   ; n_slots
+        mov     [rbx+24], r13           ; mem_bytes
+        mov     qword [rbx+32], 0       ; entry（恒 0：程序从 0 号格起）
+        mov     qword [rbx+40], 0
+        mov     qword [rbx+48], 0
+        mov     qword [rbx+56], 0
+
+        ; ---- 格子表 ----
+        mov     rsi, [g_state+G_CELLS]
+        lea     rdi, [rbx+64]
+        mov     rcx, r12
+        shl     rcx, 3                  ; n * 8 个 qword
+        rep movsq
+        ; ---- 程序可见内存 ----
+        mov     rsi, [g_scratch]
+        mov     rdi, rbx
+        add     rdi, 64
+        mov     rcx, r12
+        shl     rcx, 6
+        add     rdi, rcx
+        mov     rcx, r13
+        shr     rcx, 3
+        rep movsq
+
+        ; ---- 落盘 ----
+        mov     rcx, r15
+        mov     rdx, rbx
+        mov     r8, r14
+        call    v_dump_write
+        mov     r15, rax
+
+        mov     rcx, rbx
+        xor     edx, edx
+        call    [k_VirtualFree]
+        mov     rax, r15
+        jmp     .out
+.fail:  xor     eax, eax
+.out:   add     rsp, 0x48
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rdi
+        pop     rsi
+        pop     rbp
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
+;  rcx = 路径, rdx = 数据, r8 = 长度 -> rax = 1/0
+;---------------------------------------------------------------------
+v_dump_write:
+        push    rbx
+        push    rsi
+        push    r12
+        push    r13
+        sub     rsp, 0x38
+        mov     rbx, rdx
+        mov     r13, r8
+        mov     edx, 40000000h          ; GENERIC_WRITE
+        xor     r8d, r8d
+        xor     r9d, r9d
+        mov     qword [rsp+0x20], 2     ; CREATE_ALWAYS
+        mov     qword [rsp+0x28], FILE_ATTR_NORMAL
+        call    [k_CreateFileA]
+        cmp     rax, -1
+        je      .bad
+        mov     r12, rax
+        mov     rcx, r12
+        mov     rdx, rbx
+        mov     r8d, r13d
+        lea     r9, [rsp+0x30]
+        mov     qword [rsp+0x20], 0
+        call    [k_WriteFile]
+        mov     rsi, rax
+        mov     rcx, r12
+        call    [k_CloseHandle]
+        mov     rax, rsi
+        jmp     .out
+.bad:   xor     eax, eax
+.out:   add     rsp, 0x38
+        pop     r13
+        pop     r12
+        pop     rsi
+        pop     rbx
+        ret
+
+;=====================================================================
 ;  数据
 ;=====================================================================
 section '.data' data readable writeable
@@ -1152,6 +1369,8 @@ section '.data' data readable writeable
 g_aot_on        dq 0
 g_fast_on       dq 0
 g_aot_path      rb 512
+g_img_on        dq 0
+g_img_path      rb 512
 g_self_path     rb 512
 g_aot_img       dq 0
 g_aot_imgln     dq 0

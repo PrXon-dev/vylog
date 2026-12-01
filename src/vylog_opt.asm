@@ -279,5 +279,228 @@ hl_opt_mark:
         ret
 
 ;---------------------------------------------------------------------
+;  归纳变量强度削减  hl_str
+;
+;  识别代码生成器写出来的这种形状（biz.vy 的格 6/7/8）：
+;
+;      p   : mov  a, i        ; 把归纳变量搬进临时槽
+;      p+1 : muli a, K        ; a = i*K
+;      p+2 : addi a, D        ; a = i*K + D
+;
+;  循环体末尾有 i 自增，回边回到 T（<= p）。每轮都要重算一次「乘法」。
+;
+;  改写（**只动字段、不增删格子**）：
+;      p   : mov  a, a        ; 变成空转（a 已经是上一轮的 i*K+D）
+;      p+1 : muli a, 1        ; 乘 1 空转
+;      p+2 : addi a, K        ; 累加 K（原先是 D）
+;  并把回边目标从 T 改成 p+2。
+;
+;  首轮：从 T 进来一路走到 p，mov a,i / muli a,K / addi a,D 得到 i0*K+D，
+;        正确。
+;  之后：回边直接落到 p+2 只做 a += K，而 a 的值正是 (i0*K+D) + n*K，
+;        而归纳变量每轮 +1，所以恒等于 (i0+n)*K+D —— 与重算逐位相同。
+;
+;  ---- 放弃条件（宁可不动，绝不猜） ----
+;    * K 必须是正整数；D 必须存在（缺省 0 时跳过，不做特例）
+;    * 循环体内除 p 之外不允许有别的格写槽 a
+;    * 循环体内必须有 `addi i, 1`（归纳变量步长必须是 1）
+;    * mov 的源必须是循环体内的归纳变量
+;    * 回边必须是下一格不依赖 p+2 结果的简单 JMP（先只处理这种）
+;---------------------------------------------------------------------
+hl_str:
+        push    rbx
+        push    r12
+        push    r13
+        push    r14
+        push    r15
+        sub     rsp, 0x30
+
+        mov     rbx, [g_state+G_CELLS]
+        xor     r12, r12                ; 候选起点 p：逐个试
+.sloop: mov     rax, [g_hl_n]
+        cmp     r12, rax
+        jae     .sdone
+        ; 需要连续三格
+        lea     rax, [r12+3]
+        cmp     rax, [g_hl_n]
+        ja      .snext
+
+        ; ---- p 必须是 mov a, i ----
+        mov     rax, r12
+        shl     rax, 6
+        add     rax, rbx
+        mov     r13, rax                ; r13 = &p
+        cmp     qword [r13+C_OP], OP_MOV
+        jne     .snext
+        mov     r14, [r13+C_A]          ; a = 候选临时槽
+        mov     r15, [r13+C_B]          ; i = 归纳变量
+        cmp     r14, r15
+        je      .snext
+        cmp     r14, NSLOT
+        jae     .snext
+        cmp     r15, NSLOT
+        jae     .snext
+
+        ; ---- p+1 必须是 muli a, K ----
+        mov     rax, r12
+        inc     rax
+        shl     rax, 6
+        add     rax, rbx
+        cmp     qword [rax+C_OP], OP_MULI
+        jne     .snext
+        cmp     [rax+C_A], r14
+        jne     .snext
+        mov     r9, [rax+C_B]           ; K
+        test    r9, r9
+        jz      .snext                  ; K=0 没意义
+        js      .snext                  ; 负数不猜
+        mov     [rsp+0x20], r9
+
+        ; ---- p+2 必须是 addi a, D ----
+        mov     rax, r12
+        add     rax, 2
+        shl     rax, 6
+        add     rax, rbx
+        mov     [rsp+0x28], rax         ; &(p+2)
+        cmp     qword [rax+C_OP], OP_ADDI
+        jne     .snext
+        cmp     [rax+C_A], r14
+        jne     .snext
+
+        ; ---- 找循环体边界：从 p 往后扫到第一个回边 ----
+        mov     rcx, r12
+        inc     rcx
+.findloop:
+        cmp     rcx, [g_hl_n]
+        jae     .snext
+        mov     rax, rcx
+        shl     rax, 6
+        add     rax, rbx
+        mov     rdx, [rax+C_OP]
+        cmp     rdx, OP_JMP
+        jne     .fl2
+        mov     rdx, [rax+C_NEXT]
+        cmp     rdx, r12                ; 回到 p 之前？
+        jbe     .found_loop
+        jmp     .fln
+.fl2:   ; 条件跳转也可能是回边，先不支持（改写风险大）
+.fln:   inc     rcx
+        jmp     .findloop
+
+.found_loop:
+        ; rcx = 回边格号
+        mov     [rsp+0x10], rcx         ; 回边格
+
+        ; ---- 循环体 [r12, rcx] 内：统计对 a 的写、找 i 的自增 ----
+        mov     r10, r12                ; 扫描指针
+.fl_scan:
+        cmp     r10, [rsp+0x10]
+        ja      .fl_ok
+        mov     rax, r10
+        shl     rax, 6
+        add     rax, rbx
+        mov     rdx, [rax+C_OP]
+
+        ; 写槽 a 的格只能有三个：p / p+1 / p+2
+        cmp     rdx, OP_MOV
+        je      .wr
+        cmp     rdx, OP_MULI
+        je      .wr
+        cmp     rdx, OP_ADDI
+        je      .wr
+        cmp     rdx, OP_ADD
+        je      .wr
+        cmp     rdx, OP_SUB
+        je      .wr
+        cmp     rdx, OP_MUL
+        je      .wr
+        cmp     rdx, OP_DIV
+        je      .wr
+        cmp     rdx, OP_MOD
+        je      .wr
+        cmp     rdx, OP_MODI
+        je      .wr
+        cmp     rdx, OP_LDI
+        je      .wr
+        cmp     rdx, OP_INC
+        je      .wr
+        cmp     rdx, OP_DEC
+        je      .wr
+        cmp     rdx, OP_LDAX
+        je      .wr
+        cmp     rdx, OP_LDW
+        je      .wr
+        cmp     rdx, OP_LDIN
+        je      .wr
+        jmp     .fl_nw
+.wr:    cmp     [rax+C_A], r14
+        jne     .fl_nw
+        ; 是写 a：只允许 p / p+1 / p+2
+        mov     rax, r10
+        sub     rax, r12
+        cmp     rax, 2
+        ja      .snext                  ; 体里还有别的地方写 a，放弃
+
+.fl_nw: ; ---- 找 i 的自增：addi i, 1 / inc i ----
+        cmp     rdx, OP_ADDI
+        jne     .fl_inc
+        cmp     [rax+C_A], r15
+        jne     .fl_nw2
+        cmp     qword [rax+C_B], 1
+        je      .mark_got
+        jmp     .fl_nw2
+.fl_inc:
+        cmp     rdx, OP_INC
+        jne     .fl_nw2
+        cmp     [rax+C_A], r15
+        jne     .fl_nw2
+        jmp     .mark_got
+.mark_got:
+        mov     qword [rsp+0x18], 1     ; 找到自增
+        ; 自增不能出现在 p 之前（否则首轮语义不同）
+        cmp     r10, r12
+        jb      .snext
+.fl_nw2:
+        inc     r10
+        jmp     .fl_scan
+.fl_ok:
+        cmp     qword [rsp+0x18], 1
+        jne     .snext                  ; 没有 i 自增：不是归纳变量，放弃
+
+        ; ---- 改写 ----
+        ; p : mov a, a  （空转）
+        mov     [r13+C_B], r14
+        ; p+1 : muli a, 1
+        mov     rax, r12
+        inc     rax
+        shl     rax, 6
+        add     rax, rbx
+        mov     qword [rax+C_B], 1
+        ; p+2 : addi a, K
+        mov     r9, [rsp+0x20]
+        mov     rax, [rsp+0x28]
+        mov     [rax+C_B], r9
+        ; 回边改指 p+2
+        mov     rcx, [rsp+0x10]
+        mov     rax, rcx
+        shl     rax, 6
+        add     rax, rbx
+        mov     rdx, r12
+        add     rdx, 2
+        mov     [rax+C_NEXT], rdx
+        inc     qword [g_opt_strcnt]
+
+.snext: inc     r12
+        jmp     .sloop
+.sdone:
+        add     rsp, 0x30
+        pop     r15
+        pop     r14
+        pop     r13
+        pop     r12
+        pop     rbx
+        ret
+
+;---------------------------------------------------------------------
 ;  优化遍的数据
 ;---------------------------------------------------------------------

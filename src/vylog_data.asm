@@ -361,6 +361,8 @@ kern_table:
   k_WriteFile                 dq RVA _WriteFile
   k_ReadFile                  dq RVA _ReadFile
   k_CreateFileA               dq RVA _CreateFileA
+  k_DeleteFileA               dq RVA _DeleteFileA
+  k_MoveFileA                 dq RVA _MoveFileA
   k_GetFileSize               dq RVA _GetFileSize
   k_CloseHandle               dq RVA _CloseHandle
   k_VirtualAlloc              dq RVA _VirtualAlloc
@@ -418,6 +420,12 @@ _ReadFile dw 0
 align 8
 _CreateFileA dw 0
   db 'CreateFileA',0
+align 8
+_DeleteFileA dw 0
+  db 'DeleteFileA',0
+align 8
+_MoveFileA dw 0
+  db 'MoveFileA',0
 align 8
 _GetFileSize dw 0
   db 'GetFileSize',0

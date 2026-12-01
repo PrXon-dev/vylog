@@ -1,0 +1,48 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 240 10% 3.9%;
+    --foreground: 0 0% 98%;
+    --card: 240 6% 7%;
+    --card-foreground: 0 0% 98%;
+    --muted: 240 4% 14%;
+    --muted-foreground: 240 5% 65%;
+    --primary: 142 71% 45%;
+    --primary-foreground: 144 80% 6%;
+    --accent: 240 4% 14%;
+    --accent-foreground: 0 0% 98%;
+    --border: 240 4% 16%;
+    --radius: 0.75rem;
+  }
+
+  * { @apply border-border; }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+
+  ::selection {
+    background: hsl(142 71% 45% / 0.3);
+  }
+}
+
+@layer utilities {
+  .grid-bg {
+    background-image:
+      linear-gradient(to right, hsl(240 4% 16% / 0.5) 1px, transparent 1px),
+      linear-gradient(to bottom, hsl(240 4% 16% / 0.5) 1px, transparent 1px);
+    background-size: 64px 64px;
+  }
+  .glow {
+    text-shadow: 0 0 40px hsl(142 71% 45% / 0.4);
+  }
+  .code-block {
+    font-family: 'JetBrains Mono', Consolas, monospace;
+    font-size: 0.8125rem;
+    line-height: 1.7;
+  }
+}

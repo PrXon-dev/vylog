@@ -1,23 +1,35 @@
 # 构建产物
-src/vylog.exe
-src/jixiang64.exe
+src/*.exe
 src/vylog_all.asm
-bench_vs/*.exe
 *.exe
 !tools/FASM.EXE
+!sdk/bin/vylog.exe
+!sdk/bin/FASM.EXE
 
 # 运行期状态（断点续传 / 版本快照）
 *.jxstate
 *.jxsnap
+*.jxcode
 
 # 临时
+a.txt
+b.txt
 *.log
 *.heapsnapshot
 __pycache__/
-
-# AOT 产物临时目录
 .aot/
+
+# 根目录历史遗留的临时实验文件（编译/调试产物，不属于仓库）
+/_*.vy
+/_*.py
+/_*.code
+
+# 基准测试的中间产物
 bench_np/_*.exe
 bench_np/_*.c
-.jxcode
 bench_vs/result_core_cmp.json
+
+# 网站
+site/node_modules/
+site/dist/
+site/.vite/

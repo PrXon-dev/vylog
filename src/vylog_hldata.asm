@@ -113,6 +113,8 @@ g_opt_dead      dq MAX_CELLS/64 dup(?)   ; 死格位图
 g_opt_ndead     dq 0
 g_opt_oldn      dq 0                     ; 压实前的格数
 g_opt_mapbuf    dq MAX_CELLS dup(?)      ; old -> new 映射
+g_opt_strcnt    dq 0                     ; 强度削减生效次数
+g_opt_str_on    dq 0                     ; -str：启用强度削减（默认关）
 
 ; ---- 语义验证遍 ----
 VF_OP           = 1
@@ -285,6 +287,9 @@ s_k_hln     db '  cells',0
 s_k_hllab   db '  labels',0
 s_unl_nl    db ' UNROLL',13,10,0
 s_k_hldump  db '  cell dump (cell | op | A | B | next | true | false)',13,10,0
+s_img_ok    db '[IMG] grid image written -> ',0
+s_img_path  db '',0
+s_img_bad   db '[IMG] failed to write grid image',13,10,0
 s_t_hljump  db '  all jump targets inside grid',0
 s_t_hllab   db '  no numeric jump (labels only)',0
 s_t_hlop    db '  all opcodes valid',0

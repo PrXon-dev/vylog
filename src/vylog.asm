@@ -196,7 +196,8 @@ G_INPUT     = 120
 G_INLEN     = 128
 G_PATHBUF   = 136
 G_SLOTBASE  = 400
-G_CTX       = 408   ; unused shadow
+G_STDERR    = 408   ; 诊断输出句柄（原 G_CTX，无人使用）
+G_CTX       = 416   ; unused shadow（本来就和 G_QPCF 重叠）
 G_QPCF      = 416
 G_ENTRY     = 424
 G_SRCNAME   = 432
@@ -260,7 +261,8 @@ TC_RESUME  = 224   ; 恢复解释时的起始格
 TC_RESST   = 232   ; 恢复解释时已走过的步数
 TC_BMEMM   = 240   ; 字节视图掩码 = SCRATCH_W*8-1（u8 数组用）
 TC_PFN      = 248   ; par for：本 worker 还剩几轮
-TC_SIZE     = 256
+TC_OUTH     = 256   ; stdout 句柄（sys 13 用）
+TC_SIZE     = 264
 
 ; 标签记录
 L_NAME      = 0
@@ -269,11 +271,14 @@ L_CELL      = 32
 L_SIZE      = 40
 
 STD_OUTPUT_HANDLE = -11
+STD_ERROR_HANDLE  = -12
 GENERIC_WRITE_    = 40000000h
 GENERIC_READ_     = 80000000h
 CREATE_ALWAYS_    = 2
 OPEN_EXISTING_    = 3
+OPEN_ALWAYS_      = 4
 FILE_ATTR_NORMAL  = 80h
+FILE_END_         = 2       ; SetFilePointer 的位移基准：文件尾
 
 section '.text' code readable executable
 
@@ -289,6 +294,9 @@ start:
         mov     ecx, STD_OUTPUT_HANDLE
         call    [k_GetStdHandle]
         mov     [g_state+G_STDOUT], rax
+        mov     ecx, STD_ERROR_HANDLE
+        call    [k_GetStdHandle]
+        mov     [g_state+G_STDERR], rax
 
         lea     rcx, [g_qpcf]
         call    [k_QueryPerformanceFrequency]
@@ -304,6 +312,7 @@ start:
         call    v_prescan
         call    v_aot_parse
         call    v_fast_parse
+        call    v_img_parse
 
         mov     rcx, MAX_CELLS*CELL_SIZE
         call    v_reserve
