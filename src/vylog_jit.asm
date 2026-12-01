@@ -72,6 +72,8 @@ g_jit_t4        dq 0
 g_jit_t5        dq 0
 g_jit_t6        dq 0
 g_jit_t7        dq 0      ; 魔法数除法的 add 变体标志
+g_jit_mt        dq 0      ; 除数里 2 的因子个数 t
+g_jit_md        dq 0      ; d >> t（奇数）
 g_jit_cc        dq 0
 g_jit_pend      dq 0
 g_jit_leaoff    dq 0      ; 最近一条 lea r9,[r9+k] 的立即数字段地址（0 = 无）
@@ -3819,18 +3821,20 @@ v_jit_compile:
 .modi_notpow:
         ; A = A % d，无符号语义（与解释器 h_modi 的 `xor edx,edx; div` 一致）。
         ;
-        ; 乘逆元：q = floor(A*m / 2^(64+s))，m = ceil(2^(64+s)/d)。
-        ; 只要 e = m*d - 2^(64+s) < 2^s，就有
-        ;   A*m/2^(64+s) = A/d * (1 - e/2^(64+s))，误差 < (A/d)*2^-s < 1
-        ; 对一切 A < 2^64 成立，商因此精确。
+        ; 分两步：
+        ;   1) 先把除数里的 2 因子提出来。d = dd << t，于是
+        ;      floor(A/d) = floor((A>>t)/dd)，一个 shr 就够。
+        ;      这一步免费，却把魔法数从 65 位拉回 64 位：d=100 -> dd=25，
+        ;      原形式要 mulhi + 修正链共 10 条，现在只要 7 条。
+        ;      GCC 对 u64%100 生成的正是这个形状。
+        ;   2) 对 dd 用乘逆元：q = floor(A'*m / 2^(64+s))，m = ceil(2^(64+s)/dd)。
+        ;      e = m*dd - 2^(64+s) 必然 < dd，只要 e*2^(64-t) <= 2^(64+s)
+        ;      商就对一切 A < 2^64 精确。2..200000 内的除数全部有解，
+        ;      解不出就退回 div，绝不猜。
         ;
-        ; 旧版按 A < 2^31 推判据（qmax=(2^31-1)/d），`(i*104729)%997`
-        ; 在 i=23860、A=2.5e9 就越界，商多算一次，余数成了 -1；而且旧版
-        ; 编译期用 `shl rax,cl` 求 2^(64+s)，cl>63 时被掩成 mod 64，算出的
-        ; m 本身就是错的。两处一起换成按 A < 2^64 推的版本。
-        ;
-        ; 除数上限 2^32：编译器给小常数生成的魔法数除法全部落在这个范围，
-        ; 再大就退回 div（慢但正确）。
+        ; 旧版按 A < 2^31 推判据 —— (i*104729)%997 在 i=23860、A=2.5e9 就
+        ; 越界给错值；编译期还用 `shl rax,cl` 求 2^(64+s)，cl>63 时被掩成
+        ; mod 64，算出的 m 本身就是错的。现在两步都是精确整数运算。
         mov     rcx, [r14+C_B]
         mov     rax, rcx
         shr     rax, 32
@@ -3838,57 +3842,89 @@ v_jit_compile:
         cmp     rcx, 2
         jb      .modi_idiv
         mov     [g_jit_t5], rcx         ; d
-        mov     qword [g_jit_t6], 1     ; s
+        xor     r10, r10
+.mm_tz: test    rcx, 1
+        jnz     .mm_tzd
+        shr     rcx, 1
+        inc     r10
+        jmp     .mm_tz
+.mm_tzd:
+        mov     [g_jit_mt], r10         ; t
+        mov     [g_jit_md], rcx         ; dd
+        mov     qword [g_jit_t6], 0     ; s
 .mm_s:
-        ; ---- m = ceil(2^(64+s)/d)：拆成 2^s 与 2^64 两段，全程 64 位内精确 ----
+        ; ---- q = floor(2^(64+s)/dd)，r = 余数；拆成 2^s 与 2^64 两段算 ----
         mov     rcx, [g_jit_t6]
         mov     rax, 1
-        shl     rax, cl                 ; 2^s（s <= 62，装得下）
+        shl     rax, cl                 ; 2^s
         xor     edx, edx
-        div     qword [g_jit_t5]        ; q0 = 2^s/d , r0 = 2^s%d
-        mov     r10, rax
-        mov     r11, rdx                ; r0 < d <= 2^32
-        ; q_hi = ceil(r0*2^64/d)：两段 32 位移位除法，中间余数 < d < 2^32
+        div     qword [g_jit_md]        ; q0 = 2^s/dd, r0 = 2^s%dd
+        mov     r10, rax                ; q0：>0 表示 m >= 2^64
+        mov     r11, rdx                ; r0 < dd <= 2^32
         mov     rax, r11
         shl     rax, 32
         xor     edx, edx
-        div     qword [g_jit_t5]
+        div     qword [g_jit_md]
         mov     r8, rax
         mov     rax, rdx
         shl     rax, 32
         xor     edx, edx
-        div     qword [g_jit_t5]
+        div     qword [g_jit_md]
         shl     r8, 32
-        or      r8, rax
-        test    rdx, rdx
-        jz      .mm_ceil_done
-        inc     r8                      ; 还有余数 -> 进位
-.mm_ceil_done:
+        or      r8, rax                 ; floor(r0*2^64/dd) 的低 64 位
+        mov     rax, rdx                ; 余数
         mov     [g_jit_sa], r8          ; m 的低 64 位
-        mov     [g_jit_t7], r10         ; add 标志（q0 != 0 即 m >= 2^64）
-        ; ---- 判据 e < 2^s ----
-        ; e = m_full*d - 2^(64+s) < d，模 2^64 后只剩 m_low*d 的低 64 位，
-        ; 一条 imul 就能比。
-        mov     rax, r8
-        imul    rax, [g_jit_t5]
-        mov     rcx, [g_jit_t6]
-        mov     r11, 1
-        shl     r11, cl
-        cmp     rax, r11
-        jb      .mm_ok
+        mov     [g_jit_t7], r10         ; m 的高位（0 或 1）
+        ; e = (r == 0) ? 0 : dd - r
+        xor     r9, r9
+        test    rax, rax
+        jz      .mm_e
+        mov     r9, [g_jit_md]
+        sub     r9, rax
+        add     qword [g_jit_sa], 1     ; 有余数 -> 向上取整
+        adc     qword [g_jit_t7], 0
+.mm_e:
+        cmp     qword [g_jit_t7], 1
+        ja      .mm_next                ; m >= 2^65：放弃这一档
+        test    r9, r9
+        jz      .mm_ok
+        mov     r10, [g_jit_t6]
+        add     r10, [g_jit_mt]         ; s + t
+        cmp     r10, 62
+        jae     .mm_ok
+        mov     rcx, r10
+        mov     rax, 1
+        shl     rax, cl
+        cmp     r9, rax
+        jbe     .mm_ok
+.mm_next:
         inc     qword [g_jit_t6]
         cmp     qword [g_jit_t6], 63
         jb      .mm_s
-        jmp     .modi_idiv              ; 找不到就退回 div，绝不猜
+        jmp     .modi_idiv
 
 .mm_ok:
-        ; A 在寄存器池里就原地算，省掉首尾两条搬运。
         mov     rcx, [r14+C_A]
         call    jx_opnd
         test    rax, rax
         jz      .mm_mem
         mov     [g_jit_aval], rdx
-
+        mov     r9, 0                   ; mov rax, R
+        mov     r11, [g_jit_aval]
+        mov     r10b, 0x8B
+        call    jx_rr
+        mov     r11, [g_jit_mt]
+        test    r11, r11
+        jz      .mm_mov_m
+        mov     r8d, 0x48               ; shr rax, t   -> A' = A >> t
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, r11d
+        call    je_b
+.mm_mov_m:
         ; ---- mov rcx, m（高位为零时用 5 字节的 mov ecx,imm32）----
         mov     r8, [g_jit_sa]
         shr     r8, 32
@@ -3904,12 +3940,7 @@ v_jit_compile:
         call    jx_imm64
 
 .mm_have_m:
-        ; rax = A（R 里也还留着 A，供最后的回乘相减）
-        mov     r9, 0
-        mov     r11, [g_jit_aval]
-        mov     r10b, 0x8B
-        call    jx_rr
-        mov     r8d, 0x48               ; mul rcx -> rdx = mulhi(A,m), rax = low
+        mov     r8d, 0x48               ; mul rcx -> rdx = mulhi(A',m), rax = low
         call    je_b
         mov     r8d, 0xF7
         call    je_b
@@ -3929,17 +3960,28 @@ v_jit_compile:
         jmp     .mm_rem_r
 
 .mm_add_r:
-        ; m 是 65 位（m = 2^64 + m_low），进到这里的 rdx 是 mulhi(A*m_low)。
-        ; A*m = A*m_low + A*2^64，所以 mulhi(A*m) = rdx + A。少一个 A，
-        ; 用 LLVM 的等价形式补：
-        ;   t = rdx + ((A - rdx) >> 1)      （因为 (A-hi)/2 + hi = (A+hi)/2）
+        ; m 是 65 位（m = 2^64 + m_low），进到这里的 rdx 是 mulhi(A'*m_low)。
+        ; A'*m = A'*m_low + A'*2^64，所以 mulhi(A'*m) = rdx + A'。用 LLVM 的
+        ; 等价形式补上那一个 A'：
+        ;   t = rdx + ((A' - rdx) >> 1)      （因为 (A'-hi)/2 + hi = (A'+hi)/2）
         ;   q = t >> (s-1)
-        ; 这里 rdx <= A 恒成立，右移对正数逻辑/算术等价。
-        ; R 里那份 A 要留到最后回乘，所以中间量全走 rax。
-        mov     r9, 0                   ; mov rax, R   (rax = A)
+        ; rdx <= A' 恒成立，右移对正数逻辑/算术等价。
+        mov     r9, 0                   ; mov rax, R   (A)
         mov     r11, [g_jit_aval]
         mov     r10b, 0x8B
         call    jx_rr
+        mov     r11, [g_jit_mt]
+        test    r11, r11
+        jz      .mm_add_go
+        mov     r8d, 0x48               ; shr rax, t   -> A'
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, r11d
+        call    je_b
+.mm_add_go:
         mov     r8d, 0x48               ; sub rax, rdx
         call    je_b
         mov     r8d, 0x29
@@ -3969,10 +4011,33 @@ v_jit_compile:
         call    je_b
 
 .mm_rem_r:
-        ; r = A - q*d（q 在 rdx）
-        ; imul rdx, d —— d 可能是 2^32-1，而 imm32 会被当作有符号数
-        ; 解释（0xFFFFFFFF = -1）。所以 d 走寄存器：mov ecx,d 会毁掉
-        ; rcx 里的 m，而 m 这段已经用完，安全。
+        ; r = A - q*d（q 在 rdx）。三操作数 imul 把「先装 d 再乘」并成一条。
+        ; d 可能是 2^32-1，imm32 会被当有符号数解释，所以超范围时走寄存器。
+        mov     r11, [g_jit_t5]
+        cmp     r11, 127
+        ja      .mm_rem_w32
+        mov     r8d, 0x48               ; imul rdx, rdx, imm8
+        call    je_b
+        mov     r8d, 0x6B
+        call    je_b
+        mov     r8d, 0xD2
+        call    je_b
+        mov     r8d, r11d               ; imm8 只占 1 字节，必须 je_b
+        call    je_b
+        jmp     .mm_rem_sub
+.mm_rem_w32:
+        cmp     r11, 0x7FFFFFFF
+        ja      .mm_rem_reg
+        mov     r8d, 0x48               ; imul rdx, rdx, imm32
+        call    je_b
+        mov     r8d, 0x69
+        call    je_b
+        mov     r8d, 0xD2
+        call    je_b
+        mov     r8d, r11d
+        call    je_d
+        jmp     .mm_rem_sub
+.mm_rem_reg:
         mov     r8d, 0xB9               ; mov ecx, d
         call    je_b
         mov     r8d, dword [g_jit_t5]
@@ -3985,6 +4050,7 @@ v_jit_compile:
         call    je_b
         mov     r8d, 0xD1
         call    je_b
+.mm_rem_sub:
         mov     r9, 2                   ; reg = rdx
         mov     r11, [g_jit_aval]       ; rm  = R (= A)
         mov     r10b, 0x29
@@ -4009,7 +4075,18 @@ v_jit_compile:
         call    je_b
         mov     r8d, 0xC0
         call    je_b
-
+        mov     r11, [g_jit_mt]
+        test    r11, r11
+        jz      .mm_mem_m
+        mov     r8d, 0x48               ; shr rax, t
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, r11d
+        call    je_b
+.mm_mem_m:
         mov     r8, [g_jit_sa]          ; mov rcx, m
         shr     r8, 32
         jnz     .mm_mem_wide
@@ -4041,7 +4118,7 @@ v_jit_compile:
         call    je_b
         jmp     .mm_mem_rem
 .mm_mem_add:
-        mov     r8d, 0x66               ; movq rax, xmm0
+        mov     r8d, 0x66               ; movq rax, xmm0   (A)
         call    je_b
         mov     r8d, 0x48
         call    je_b
@@ -4051,6 +4128,18 @@ v_jit_compile:
         call    je_b
         mov     r8d, 0xC0
         call    je_b
+        mov     r11, [g_jit_mt]
+        test    r11, r11
+        jz      .mm_mem_add_go
+        mov     r8d, 0x48               ; shr rax, t
+        call    je_b
+        mov     r8d, 0xC1
+        call    je_b
+        mov     r8d, 0xE8
+        call    je_b
+        mov     r8d, r11d
+        call    je_b
+.mm_mem_add_go:
         mov     r8d, 0x48               ; sub rax, rdx
         call    je_b
         mov     r8d, 0x29
@@ -4079,9 +4168,31 @@ v_jit_compile:
         dec     r8d
         call    je_b
 .mm_mem_rem:
-        ; imul rdx, d —— d 可能是 2^32-1，而 imm32 会被当作有符号数
-        ; 解释（0xFFFFFFFF = -1）。所以 d 走寄存器：mov ecx,d 会毁掉
-        ; rcx 里的 m，而 m 这段已经用完，安全。
+        mov     r11, [g_jit_t5]
+        cmp     r11, 127
+        ja      .mm_mem_w32
+        mov     r8d, 0x48               ; imul rdx, rdx, imm8
+        call    je_b
+        mov     r8d, 0x6B
+        call    je_b
+        mov     r8d, 0xD2
+        call    je_b
+        mov     r8d, r11d
+        call    je_b
+        jmp     .mm_mem_sub
+.mm_mem_w32:
+        cmp     r11, 0x7FFFFFFF
+        ja      .mm_mem_reg
+        mov     r8d, 0x48               ; imul rdx, rdx, imm32
+        call    je_b
+        mov     r8d, 0x69
+        call    je_b
+        mov     r8d, 0xD2
+        call    je_b
+        mov     r8d, r11d
+        call    je_d
+        jmp     .mm_mem_sub
+.mm_mem_reg:
         mov     r8d, 0xB9               ; mov ecx, d
         call    je_b
         mov     r8d, dword [g_jit_t5]
@@ -4094,7 +4205,8 @@ v_jit_compile:
         call    je_b
         mov     r8d, 0xD1
         call    je_b
-        mov     r8d, 0x66               ; movq rax, xmm0
+.mm_mem_sub:
+        mov     r8d, 0x66               ; movq rax, xmm0   (原始 A)
         call    je_b
         mov     r8d, 0x48
         call    je_b
@@ -4418,6 +4530,9 @@ v_jit_compile:
         mov     rcx, JIT_SENT
         call    jx_flush
         call    je_jmp
+        ; halt 之后没有「下一格」，必须显式回尾声。靠落到下一行是脆的：
+        ; 这里后来插进了 parfor/parend，halt 直接落进 .c_parfor 被判死。
+        jmp     .epi
 
 ;----------------- parfor A, n -> body, exit
 ;

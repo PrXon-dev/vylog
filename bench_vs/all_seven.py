@@ -4,7 +4,9 @@
 口径
 - 每用例取 min-of-N（min 最不受系统抢占污染）。
 - 全部进程固定在 CPU 2（一个 P 核），与 .aot/final.py 一致。
-- Vylog JIT 报 `kernel wall (ns)`：只算内核执行，编译/预热已排除。
+- Vylog JIT 优先取 `kernel wall (ns)`（只算内核执行，排除编译/预热）；
+  该行不存在时（例如整表退回解释器）退回 `elapsed (ns)`，并在表下方
+  列出每个用例实际取的是哪一个。绝不静默混用两个口径。
   Vylog AOT 报 `elapsed`：产物进程内计时段。
 - 其它语言报各自 im 内部计时（纯循环，已含 JIT 预热轮）。
 """
@@ -68,12 +70,19 @@ def one_shot(cmd, n=9):
                 best[k] = v
     return best
 
+MODE = {}
+
 def vylog_jit():
+    """优先 kernel wall；没有就退回 elapsed，并记录用的是哪一个。"""
     best = {}
     for c in CASES:
-        v = run([VY, "-f", f"{c}.vy"], n=9, pattern=r"(?:kernel wall|elapsed) \(ns\): (\d+)")
-        if v:
-            best[c] = v
+        k = run([VY, "-f", f"{c}.vy"], n=9, pattern=r"kernel wall \(ns\): (\d+)")
+        if k:
+            best[c], MODE[c] = k, "kernel"
+            continue
+        e = run([VY, "-f", f"{c}.vy"], n=9, pattern=r"elapsed \(ns\): (\d+)")
+        if e:
+            best[c], MODE[c] = e, "elapsed"
     return best
 
 def vylog_aot():
@@ -124,6 +133,9 @@ def main():
             v = d.get(c)
             row += f"{v/1e6:>12.3f}" if v else f"{'-':>12}"
         print(row)
+
+    print()
+    print("Vylog-JIT 口径: " + ", ".join(f"{c}={MODE.get(c,'-')}" for c in CASES))
 
     print()
     print("### x Vylog-JIT (>1 = Vylog slower)")
