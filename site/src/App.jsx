@@ -211,19 +211,37 @@ print s                     ; 60`}
           </Code>
 
           <Code title="库：一段格子 + 一条 ABI">
-{`; 槽3 = 返回格号，槽4 = 参数a/结果
-var ra = 0
-var a  = 0
-var L  = emit(lt, 4, 5)     ; a < b ?
-var g  = emit(sub, 5, 4)    ; b -= a
-        emit(jmp, 0, 0)
-        emit(jmpi, 3, 0)    ; 返回
+{`; ABI：槽3 = 返回格号，槽4 = a/结果，槽5 = b
+var s0 = 0                  ; 占位，把下面挤到槽 3
+var s1 = 0
+var s2 = 0
+var ra = 0                  ; 槽 3
+var a  = 0                  ; 槽 4
+var b  = 0                  ; 槽 5
+var L  = 0
+var g1 = 0
+var g3 = 0
+var g5 = 0
+var ex = 0
 
-patch L, 5, g               ; 真分支
-patch L+1, 3, L             ; 回边
+L  = emit(lt, 4, 5)         ; a < b ?
+g1 = emit(lt, 5, 4)         ; b < a ?
+g3 = emit(sub, 5, 4)        ; b -= a
+     emit(jmp, 0, 0)
+g5 = emit(sub, 4, 5)        ; a -= b
+     emit(jmp, 0, 0)
+ex = emit(jmpi, 3, 0)       ; 按槽 3 跳回
 
-ra = cell(@after)
+patch L,  5, g3             ; 真分支
+patch L,  6, g1
+patch g1, 5, g5
+patch g1, 6, ex
+patch L+3, 3, L             ; 两条回边
+patch L+5, 3, L
+
+ra = cell(@after)           ; 返回地址 = 格号
 a = 48
+b = 18
 jump L
 @after:
 print a                     ; 6`}
